@@ -3,7 +3,7 @@ import { useAuthStore } from "@/stores/auth"
 import { useMenuStore } from "@/stores/menu"
 import { staticRoutes, routeComponents, notFoundRoute, staticMenuRoutePaths } from "./routes"
 import { setupNProgress } from "@/utils/nprogress"
-import { notifyBackendUnreachable, withTransientRetry } from "@/utils/requestError"
+import { delay, markTransient, notifyBackendUnreachable, withTransientRetry } from "@/utils/requestError"
 
 const NProgress = setupNProgress()
 
@@ -138,10 +138,15 @@ router.beforeEach(async (to, from, next) => {
     return next("/login")
   }
 
-  // 获取用户信息（首次或菜单为空时重新获取）
+  // 本地没有用户/菜单时才等权限接口；最多 5 秒，超时仍放行（可进静态 /home）
   if (!authStore.user || !menuStore.menus?.length) {
     try {
-      await withTransientRetry(() => authStore.getUserInfo())
+      await Promise.race([
+        withTransientRetry(() => authStore.getUserInfo(), { retries: 0 }),
+        delay(5000).then(() => {
+          throw markTransient(new Error("获取用户信息超时"))
+        }),
+      ])
     } catch (error) {
       console.error("获取用户信息失败:", error)
       if (!authStore.isLoggedIn) {

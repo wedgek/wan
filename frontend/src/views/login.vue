@@ -107,7 +107,7 @@ import { useMenuStore } from '@/stores/menu.js'
 import { ElMessage } from 'element-plus'
 import { getStorage, setStorage, removeStorage } from '@/utils/storage.js'
 import { getTimeGreeting } from '@/utils/time.js'
-import { withTransientRetry } from '@/utils/requestError.js'
+import { delay, markTransient, withTransientRetry } from '@/utils/requestError.js'
 
 const authStore = useAuthStore()
 const menuStore = useMenuStore()
@@ -194,7 +194,12 @@ const handleLogin = async () => {
 
     let profileOk = true
     try {
-      await withTransientRetry(() => authStore.getUserInfo())
+      await Promise.race([
+        withTransientRetry(() => authStore.getUserInfo(), { retries: 0 }),
+        delay(5000).then(() => {
+          throw markTransient(new Error("获取用户信息超时"))
+        }),
+      ])
     } catch (error) {
       if (!authStore.isLoggedIn) throw error
       profileOk = false

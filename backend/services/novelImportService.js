@@ -114,6 +114,15 @@ function colLetterToIndex(ref) {
   return Math.max(0, n - 1)
 }
 
+function decodeXmlEntity(code) {
+  if (!Number.isFinite(code) || code < 0 || code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff)) return ''
+  try {
+    return String.fromCodePoint(code)
+  } catch {
+    return ''
+  }
+}
+
 function decodeXmlText(s) {
   return String(s || '')
     .replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g, '$1')
@@ -122,6 +131,8 @@ function decodeXmlText(s) {
     .replace(/&quot;/g, '"')
     .replace(/&apos;/g, "'")
     .replace(/&amp;/g, '&')
+    .replace(/&#x([0-9a-fA-F]+);/g, (all, hex) => decodeXmlEntity(parseInt(hex, 16)) || all)
+    .replace(/&#(\d+);/g, (all, num) => decodeXmlEntity(parseInt(num, 10)) || all)
 }
 
 function findZipEocd(buf) {

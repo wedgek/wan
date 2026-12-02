@@ -2790,4 +2790,272 @@ router.post('/books/import', requirePerm(PERM.books, '书籍'), handleImport('pa
 router.post('/sync/import', requireAnyPerm([PERM.sync, PERM.books], '导入'), handleImport())
 router.post('/promo-links/import', requirePerm(PERM.promo, '推广链接'), handleImport('promo'))
 
+function autoTemplates(d, source, channelId) {
+  if (source === 'changdu') {
+    return d
+      .prepare(
+        `SELECT * FROM novel_recharge_templates
+         WHERE enabled = 1 AND source = 'changdu' AND batch_id != '' AND (channel_id = ? OR channel_id = '')
+         ORDER BY id ASC`,
+      )
+      .all(channelId)
+  }
+  return d
+    .prepare(
+      `SELECT * FROM novel_recharge_templates
+       WHERE enabled = 1 AND batch_id != '' AND (channel_id = ? OR channel_id = '')
+         AND (source IS NULL OR source = '' OR source = 'dianzhong')
+       ORDER BY id ASC`,
+    )
+    .all(channelId)
+}
+
+function autoResolveChannel(source, channelId) {
+  const id = String(channelId || '').trim()
+  if (source === 'changdu') {
+    const picked = id || ((changdu.listChannels()[0] || {}).id || '')
+    if (!picked || !changdu.findChannel(picked)) return { error: '番茄应用未配置或未选中' }
+    return { channelId: picked }
+  }
+  const picked = id || ((dianzhong.listChannels()[0] || {}).id || '')
+  if (!picked || !dianzhong.findChannel(picked)) return { error: '点众投放账号未配置或未选中' }
+  return { channelId: picked }
+}
+
+function linkPathReady(source, path) {
+  const text = String(path || '').trim()
+  if (!text || /^(changdu|dianzhong):/i.test(text)) return false
+  if (source === 'changdu') return changduLaunchPathReady(text)
+  return true
+}
+
+function autoLinkStatus(localBookId, source, channelId) {
+  const d = database()
+  const src = source === 'changdu' ? 'changdu' : 'dianzhong'
+  const channel = autoResolveChannel(src, channelId)
+  if (channel.error) return { ready: false, error: channel.error, templateCount: 0, readyCount: 0, missing: [], monitorMissing: 0 }
+  const templates = autoTemplates(d, src, channel.channelId)
+  const links = d
+    .prepare(
+      `SELECT goods_batch_id, path, url, referral_id, monitor1, monitor2
+       FROM novel_promo_links
+       WHERE book_id = ? AND IFNULL(source, 'dianzhong') = ? AND status != 'inactive'`,
+    )
+    .all(localBookId, src)
+  const readyLinks = links.filter((row) => row.referral_id && linkPathReady(src, row.path || row.url))
+  const readyBatches = new Set(readyLinks.map((row) => String(row.goods_batch_id || '')).filter(Boolean))
+  const missing = templates.filter((row) => !readyBatches.has(String(row.batch_id)))
+  return {
+    ready: templates.length > 0 && missing.length === 0,
+    templateCount: templates.length,
+    readyCount: templates.length - missing.length,
+    missing: missing.map((row) => row.name || row.batch_id),
+    monitorMissing: readyLinks.filter((row) => !row.monitor1 && !row.monitor2).length,
+    channelId: channel.channelId,
+    error: templates.length ? '' : src === 'changdu' ? '该应用没有投入使用的付费面板' : '该账号没有投入使用的充值模板',
+  }
+}
+
+async function autoCreateBookLinks(input) {
+  const source = input && input.source === 'changdu' ? 'changdu' : 'dianzhong'
+  const d = database()
+  const extBookId = String((input && input.externalBookId) || '').trim()
+  const bookName = String((input && input.bookName) || '').trim()
+  const store = String((input && input.store) || '').trim()
+  if (!extBookId) return { error: '缺少书籍ID' }
+  const channel = autoResolveChannel(source, input && input.channelId)
+  if (channel.error) return channel
+  const channelId = channel.channelId
+  const localBookId = findOrCreateBookByExternal(d, extBookId, store, bookName)
+  if (!localBookId) return { error: '书籍没有写入' }
+  if (bookName || store) {
+    d.prepare(
+      `UPDATE novel_books SET
+         name = CASE WHEN name = '' AND ? != '' THEN ? ELSE name END,
+         store = CASE WHEN store = '' AND ? != '' THEN ? ELSE store END,
+         last_seen_at = datetime('now'),
+         updated_at = datetime('now')
+       WHERE id = ?`,
+    ).run(bookName, bookName, store, store, localBookId)
+  }
+  const templates = autoTemplates(d, source, channelId)
+  if (!templates.length) {
+    return {
+      error: source === 'changdu' ? '该应用没有投入使用的付费面板' : '该账号没有投入使用的充值模板',
+      localBookId,
+      channelId,
+    }
+  }
+  const existing = d
+    .prepare(
+      `SELECT goods_batch_id FROM novel_promo_links
+       WHERE book_id = ? AND IFNULL(source, 'dianzhong') = ? AND status != 'inactive' AND goods_batch_id != ''`,
+    )
+    .all(localBookId, source)
+  const have = new Set(existing.map((row) => String(row.goods_batch_id || '')))
+  const pause = input && typeof input.pause === 'function' ? input.pause : async () => {}
+  let created = 0
+  let skipped = 0
+  const warnings = []
+  const createdIds = new Set()
+  const pendingPaths = []
+  let bookDistributorId = ''
+  let distMap = {}
+  let callbackConfigId = '0'
+  if (source === 'changdu') {
+    const mapped = await changdu.templateDistributorMap(channelId)
+    distMap = (mapped && mapped.data) || {}
+    const resolved = await changdu.resolveCallbackConfigId(channelId)
+    callbackConfigId = typeof resolved === 'string' && resolved ? resolved : '0'
+  }
+  for (const tpl of templates) {
+    if (have.has(String(tpl.batch_id))) {
+      skipped += 1
+      continue
+    }
+    await pause()
+    if (source === 'changdu') {
+      const app = changdu.findChannel(channelId)
+      const name = changdu.legalPromoName(changdu.publicConfigPromoName(tpl.name, app && app.label))
+      const distributorId = distMap[String(tpl.batch_id)] || ''
+      const result = await changdu.createReferral({
+        bookId: extBookId,
+        name,
+        mediaSource: 'dy',
+        chapterIdx: 1,
+        channelId,
+        appId: channelId,
+        batchId: tpl.batch_id,
+        distributorId,
+        callbackConfigId,
+      })
+      if (result.error) {
+        warnings.push(`${tpl.name}：${result.error}`)
+        continue
+      }
+      created += 1
+      if (!bookDistributorId && distributorId) bookDistributorId = distributorId
+      const referralId = changduReferralId(result.data)
+      if (referralId) {
+        createdIds.add(referralId)
+        pendingPaths.push({ referralId, distributorId })
+      }
+      upsertDianzhongReferral(
+        d,
+        changdu.normalizePromotionItem(result.data, {
+          bookId: extBookId,
+          name,
+          mediaSource: 'dy',
+          chapterIdx: 1,
+          iaa_config_id: tpl.batch_id,
+          createTime: nowShanghai(),
+        }),
+        localBookId,
+        channelId,
+        'changdu',
+      )
+      continue
+    }
+    const name = dianzhong.publicConfigPromoName(tpl.name)
+    const result = await dianzhong.createReferral({
+      bookId: extBookId,
+      name,
+      mediaSource: 'dy',
+      chapterIdx: 1,
+      channelId,
+      batchId: tpl.batch_id,
+    })
+    if (result.error) {
+      warnings.push(`${tpl.name}：${result.error}`)
+      continue
+    }
+    created += 1
+    const referralId = createdReferralId(result.data, 'dianzhong')
+    if (referralId) createdIds.add(referralId)
+    upsertDianzhongReferral(
+      d,
+      asReferralItem(result.data, {
+        bookId: extBookId,
+        name,
+        mediaSource: 'dy',
+        chapterIdx: 1,
+        goods: 0,
+        referral_goods_batch_id: tpl.batch_id,
+        createTime: nowShanghai(),
+      }),
+      localBookId,
+      channelId,
+    )
+  }
+  if (created && source === 'changdu') {
+    const synced = await syncChangduBookReferralsWithRetry(d, extBookId, channelId, localBookId, bookDistributorId, {
+      onlyReferralIds: createdIds,
+    })
+    if (synced && synced.error) warnings.push(`回写：${synced.error}`)
+    const missingPaths = await awaitChangduLaunchPaths(d, channelId, localBookId, extBookId, pendingPaths)
+    if (missingPaths.length) warnings.push(`${missingPaths.length} 条启动页还在生成`)
+  } else if (created) {
+    const synced = await syncBookReferralsWithRetry(d, extBookId, channelId, localBookId, { onlyReferralIds: createdIds })
+    if (synced && synced.error) warnings.push(`回写：${synced.error}`)
+  }
+  return { localBookId, channelId, created, skipped, planned: templates.length, warnings }
+}
+
+async function autoRefreshBookLinks(input) {
+  const source = input && input.source === 'changdu' ? 'changdu' : 'dianzhong'
+  const d = database()
+  const localBookId = parseInt(input && input.localBookId, 10) || 0
+  const extBookId = String((input && input.externalBookId) || '').trim()
+  if (!localBookId) return { error: '缺少本地书籍' }
+  const channel = autoResolveChannel(source, input && input.channelId)
+  if (channel.error) return channel
+  const channelId = channel.channelId
+  if (source === 'changdu') {
+    const bound = await changdu.listBoundChannels(channelId)
+    if (bound.error) return bound
+    const distributorIds = []
+    const seen = new Set()
+    for (const row of bound.data || []) {
+      const distributorId = String(row.distributor_id || '').trim()
+      if (!distributorId || seen.has(distributorId)) continue
+      seen.add(distributorId)
+      distributorIds.push(distributorId)
+    }
+    const warnings = []
+    for (const distributorId of distributorIds) {
+      const synced = await syncChangduReferralsFromRemote(
+        d,
+        { bookId: extBookId, channelId, appId: channelId, distributorId, size: 50 },
+        localBookId,
+        { maxPages: 2 },
+      )
+      if (synced.error) warnings.push(synced.error)
+    }
+    const rows = d
+      .prepare(`SELECT referral_id FROM novel_promo_links WHERE book_id = ? AND source = 'changdu' AND referral_id != ''`)
+      .all(localBookId)
+    await awaitChangduLaunchPaths(
+      d,
+      channelId,
+      localBookId,
+      extBookId,
+      rows.map((row) => ({ referralId: row.referral_id, distributorId: '' })),
+    )
+    const status = autoLinkStatus(localBookId, source, channelId)
+    if (warnings.length) status.warning = warnings.join('；')
+    return status
+  }
+  const synced = await syncReferralsFromRemote(
+    d,
+    { bookId: extBookId, channelId, size: 100 },
+    localBookId,
+    { maxPages: 3 },
+  )
+  if (synced.error) return synced
+  return autoLinkStatus(localBookId, source, channelId)
+}
+
 module.exports = router
+module.exports.autoCreateBookLinks = autoCreateBookLinks
+module.exports.autoRefreshBookLinks = autoRefreshBookLinks
+module.exports.autoLinkStatus = autoLinkStatus

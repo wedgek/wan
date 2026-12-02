@@ -36,6 +36,9 @@ export const routeComponents = {
   novelPromoTemplates: () => import("@/views/novel/promo-templates/index.vue"),
   novelRechargeTemplates: () => import("@/views/novel/recharge-templates/index.vue"),
   novelSync: () => import("@/views/novel/sync/index.vue"),
+  novelAutoTasks: () => import("@/views/novel/auto-tasks/index.vue"),
+  novelAutoIntake: () => import("@/views/novel/auto-intake/index.vue"),
+  novelAutoStrategies: () => import("@/views/novel/auto-strategies/index.vue"),
 }
 
 
@@ -385,6 +388,39 @@ export const staticRoutes = [
     },
   },
   {
+    path: "/novel/auto-intake",
+    name: "menuNovelAutoIntake",
+    component: () => import("@/views/novel/auto-intake/index.vue"),
+    meta: {
+      requiresAuth: true,
+      showNavbar: true,
+      showSidebar: true,
+      title: "导入表格",
+    },
+  },
+  {
+    path: "/novel/auto-strategies",
+    name: "menuNovelAutoStrategies",
+    component: () => import("@/views/novel/auto-strategies/index.vue"),
+    meta: {
+      requiresAuth: true,
+      showNavbar: true,
+      showSidebar: true,
+      title: "策略配置",
+    },
+  },
+  {
+    path: "/novel/auto-tasks",
+    name: "menuNovelAutoTasks",
+    component: () => import("@/views/novel/auto-tasks/index.vue"),
+    meta: {
+      requiresAuth: true,
+      showNavbar: true,
+      showSidebar: true,
+      title: "任务列表",
+    },
+  },
+  {
     path: "/novel/sync",
     name: "menuNovelSync",
     component: () => import("@/views/novel/sync/index.vue"),
@@ -426,6 +462,9 @@ export const staticMenuRoutePaths = new Set([
   "/novel/promo-templates",
   "/novel/recharge-templates",
   "/novel/sync",
+  "/novel/auto-tasks",
+  "/novel/auto-intake",
+  "/novel/auto-strategies",
 ])
 
 

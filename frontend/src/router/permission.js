@@ -4,32 +4,51 @@ import { addDynamicRoutes } from "@/router"
 import { ElMessage } from "element-plus"
 import { notifyBackendUnreachable, withTransientRetry } from "@/utils/requestError"
 
-// 初始化权限（force: true 时强制刷新路由）
+let refreshPromise = null
+
+/** 后台拉一次权限；并发调用复用同一请求，避免启动和路由守卫打两次 */
+export function refreshSessionPermission({ notify = false } = {}) {
+  if (refreshPromise) return refreshPromise
+  const authStore = useAuthStore()
+  const menuStore = useMenuStore()
+  refreshPromise = (async () => {
+    try {
+      await withTransientRetry(() => authStore.getUserInfo(), { retries: 0 })
+      if (menuStore.menus?.length) addDynamicRoutes(menuStore.menus)
+    } catch (error) {
+      console.error("权限刷新失败:", error)
+      if (!authStore.isLoggedIn) return
+      if (notify) notifyBackendUnreachable()
+    }
+  })().finally(() => {
+    refreshPromise = null
+  })
+  return refreshPromise
+}
+
+// 初始化权限（force: true 时强制等接口并刷新路由）
 export async function initPermission({ force = false } = {}) {
   const authStore = useAuthStore()
   const menuStore = useMenuStore()
 
-  // 仅首次初始化时从 localStorage 恢复
   if (!force) {
     authStore.initAuth()
     if (!authStore.isLoggedIn) return
+    // 先用本地菜单挂路由，立刻让页面 mount；权限接口放到后台，Pending 时不再挡住转圈
+    if (menuStore.menus?.length) addDynamicRoutes(menuStore.menus)
+    void refreshSessionPermission({ notify: true })
+    return
   }
 
   try {
     await withTransientRetry(() => authStore.getUserInfo())
   } catch (error) {
     console.error("权限初始化失败:", error)
-    // 401 拦截里已经清过会话；网络失败、后端重启不能把本地登录态清掉
     if (!authStore.isLoggedIn) return
-    if (force) {
-      ElMessage.error("刷新权限失败：" + (error?.message || "请稍后重试"))
-    } else {
-      notifyBackendUnreachable()
-    }
+    ElMessage.error("刷新权限失败：" + (error?.message || "请稍后重试"))
   }
 
   if (menuStore.menus?.length) {
-    addDynamicRoutes(menuStore.menus, { force })
+    addDynamicRoutes(menuStore.menus, { force: true })
   }
 }
-

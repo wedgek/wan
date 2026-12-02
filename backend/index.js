@@ -40,9 +40,12 @@ const hasExplicitPort = rawPort !== undefined && rawPort !== "" && !Number.isNaN
 db.initDb()
 db.reconcileDouyinProcessingOnBoot()
 db.reconcileStaleVideoJobsOnBoot()
+require("./services/novelAutoService").start()
 
 const app = express()
 app.disable("x-powered-by")
+// JSON 接口不要 ETag。Chrome 对 304/校验异常时可能把 XHR 一直停在 Pending，登录后拉权限会卡死
+app.set("etag", false)
 // 置于 Nginx 后时启用：export TRUST_PROXY=1，以便 req.ip / 限流等识别真实客户端
 if (process.env.TRUST_PROXY === "1") {
   app.set("trust proxy", 1)

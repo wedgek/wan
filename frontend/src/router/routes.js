@@ -37,7 +37,7 @@ export const routeComponents = {
   novelRechargeTemplates: () => import("@/views/novel/recharge-templates/index.vue"),
   novelSync: () => import("@/views/novel/sync/index.vue"),
   novelAutoTasks: () => import("@/views/novel/auto-tasks/index.vue"),
-  novelAutoIntake: () => import("@/views/novel/auto-intake/index.vue"),
+  novelAutoIntake: () => import("@/views/novel/auto-tasks/index.vue"),
   novelAutoStrategies: () => import("@/views/novel/auto-strategies/index.vue"),
 }
 
@@ -389,14 +389,7 @@ export const staticRoutes = [
   },
   {
     path: "/novel/auto-intake",
-    name: "menuNovelAutoIntake",
-    component: () => import("@/views/novel/auto-intake/index.vue"),
-    meta: {
-      requiresAuth: true,
-      showNavbar: true,
-      showSidebar: true,
-      title: "导入表格",
-    },
+    redirect: "/novel/auto-tasks",
   },
   {
     path: "/novel/auto-strategies",
@@ -406,7 +399,7 @@ export const staticRoutes = [
       requiresAuth: true,
       showNavbar: true,
       showSidebar: true,
-      title: "策略配置",
+      title: "策略",
     },
   },
   {
@@ -417,7 +410,7 @@ export const staticRoutes = [
       requiresAuth: true,
       showNavbar: true,
       showSidebar: true,
-      title: "任务列表",
+      title: "任务",
     },
   },
   {

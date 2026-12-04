@@ -6,13 +6,11 @@ export const chunkRules = {
     if (!id.includes('node_modules')) return
 
     const nid = id.split(path.sep).join('/')
-    // Vue 生态 + Element Plus 打在同一包，避免 vendor-other 调用 Vue 时引用不一致
+    // 只把 Vue 运行时放进首屏包。Element Plus 和图标按页面拆，避免一打开就解析 1MB+
     if (nid.includes('/node_modules/vue/')) return 'vendor-vue'
     if (nid.includes('/node_modules/@vue/')) return 'vendor-vue'
     if (nid.includes('/node_modules/vue-router/')) return 'vendor-vue'
     if (nid.includes('/node_modules/pinia/')) return 'vendor-vue'
-    if (nid.includes('/node_modules/element-plus/')) return 'vendor-vue'
-    if (nid.includes('/node_modules/@element-plus/')) return 'vendor-vue'
 
     // 工具库
     if (nid.includes('/node_modules/axios/') ||

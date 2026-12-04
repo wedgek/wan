@@ -7,8 +7,10 @@
 </template>
 
 <script setup>
-import Layout from "@/layout/index.vue"
+import { defineAsyncComponent } from "vue"
 import { useElementStore } from "@/stores/element"
+
+const Layout = defineAsyncComponent(() => import("@/layout/index.vue"))
 
 const element = useElementStore()
 const config = {

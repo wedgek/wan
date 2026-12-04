@@ -1,5 +1,3 @@
-import { ElMessage } from "element-plus"
-
 let lastUnreachableAt = 0
 
 /** 网络中断、超时、502/503：后端重启或代理连不上，不是登录失效 */
@@ -50,5 +48,7 @@ export function notifyBackendUnreachable() {
   const now = Date.now()
   if (now - lastUnreachableAt < 8000) return
   lastUnreachableAt = now
-  ElMessage.warning("暂时没能同步登录信息，已保留当前登录状态")
+  import("element-plus/es/components/message/index.mjs").then(({ ElMessage }) => {
+    ElMessage.warning("暂时没能同步登录信息，已保留当前登录状态")
+  })
 }

@@ -83,11 +83,24 @@ function sideOf(source) {
   return sourceOf(source) === 'fanqie' ? 'fanqie' : 'dianzhong'
 }
 
+function strategySource(row) {
+  const raw = String((row && (row.source || row.source_key)) || '').trim()
+  if (raw === 'fanqie' || raw === 'dianzhong') return raw
+  const hasFanqie = Boolean(row && (row.fanqie_channel_id || row.fanqieChannelId || row.fanqie_launch_strategy_id || row.fanqieLaunchStrategyId))
+  const hasDianzhong = Boolean(row && (row.dianzhong_channel_id || row.dianzhongChannelId || row.dianzhong_launch_strategy_id || row.dianzhongLaunchStrategyId))
+  if (hasFanqie && !hasDianzhong) return 'fanqie'
+  if (hasDianzhong && !hasFanqie) return 'dianzhong'
+  return ''
+}
+
 function mapStrategy(row) {
   if (!row) return null
+  const source = strategySource(row)
   return {
     id: row.id,
     name: row.name || '',
+    source,
+    copyright: source ? copyrightOf(source) : '',
     enabled: Number(row.enabled) === 1,
     intervalMinutes: Number(row.interval_minutes) || 60,
     dianzhongDir: row.dianzhong_dir || DEFAULT_DZ_DIR,
@@ -98,6 +111,7 @@ function mapStrategy(row) {
     fanqieLaunchStrategyId: Number(row.fanqie_launch_strategy_id) || 0,
     convertMd5: Number(row.convert_md5) === 1,
     linkPerMinute: Math.min(120, Math.max(1, Number(row.link_per_minute) || 30)),
+    bookConcurrency: Math.min(5, Math.max(1, Number(row.book_concurrency) || 1)),
     productLibraryMode: row.product_library_mode === 'fixed' ? 'fixed' : 'random',
     productPlatformId: row.product_platform_id || '',
     dianzhongLastFile: row.dianzhong_last_file || '',
@@ -129,6 +143,20 @@ function mapRun(row) {
   }
 }
 
+function phaseOf(row) {
+  const status = (row && row.status) || ''
+  const runStatus = (row && row.run_status) || ''
+  if (status === 'skipped') return 'skipped'
+  if (status === 'stopped') return 'stopped'
+  if (status === 'done') return 'done'
+  if (status === 'failed') return 'failed'
+  if (runStatus === 'held') return 'pending'
+  if (status === 'running' || status === 'waiting') return 'doing'
+  if (runStatus === 'queued' || runStatus === 'running') return 'queued'
+  if (status === 'pending') return 'pending'
+  return 'doing'
+}
+
 function mapBook(row) {
   if (!row) return null
   return {
@@ -149,7 +177,13 @@ function mapBook(row) {
     launchTaskId: row.launch_task_id || 0,
     platformId: row.platform_id || '',
     workerName: row.worker_name || '',
-    materialCount: materialsOf(row.materials_json).length,
+    copyright: copyrightOf(row.source),
+    dramaName: row.drama_name || '',
+    createTime: row.created_at || '',
+    strategyName: row.strategy_name || '',
+    isNew: Number(row.is_new) !== 0,
+    materials: materialsOf(row.materials_json),
+    materialCount: Number(row.material_count) || materialsOf(row.materials_json).length,
     updateTime: row.updated_at || '',
   }
 }
@@ -215,7 +249,10 @@ function normalizeStrategyInput(input, current) {
   const base = current || {}
   const interval = Number(src.intervalMinutes != null ? src.intervalMinutes : base.intervalMinutes)
   const perMinute = Number(src.linkPerMinute != null ? src.linkPerMinute : base.linkPerMinute)
+  const concurrency = Number(src.bookConcurrency != null ? src.bookConcurrency : base.bookConcurrency)
+  const picked = String(src.source != null ? src.source : base.source || '').trim()
   return {
+    source: picked === 'fanqie' ? 'fanqie' : picked === 'dianzhong' ? 'dianzhong' : '',
     name: String(src.name != null ? src.name : base.name || '').trim().slice(0, 40),
     enabled: src.enabled != null ? (src.enabled ? 1 : 0) : base.enabled ? 1 : 0,
     intervalMinutes: Math.min(24 * 60, Math.max(5, Number.isFinite(interval) ? interval : 60)),
@@ -227,6 +264,7 @@ function normalizeStrategyInput(input, current) {
     fanqieLaunchStrategyId: Number(src.fanqieLaunchStrategyId != null ? src.fanqieLaunchStrategyId : base.fanqieLaunchStrategyId) || 0,
     convertMd5: src.convertMd5 != null ? (src.convertMd5 ? 1 : 0) : base.convertMd5 ? 1 : 0,
     linkPerMinute: Math.min(120, Math.max(1, Number.isFinite(perMinute) ? perMinute : 30)),
+    bookConcurrency: Math.min(5, Math.max(1, Number.isFinite(concurrency) ? concurrency : 1)),
     productLibraryMode: (src.productLibraryMode != null ? src.productLibraryMode : base.productLibraryMode) === 'fixed' ? 'fixed' : 'random',
     productPlatformId: String(src.productPlatformId != null ? src.productPlatformId : base.productPlatformId || '').trim(),
   }
@@ -239,19 +277,21 @@ function saveStrategy(input, id) {
   if (id && !current) return { error: '策略不存在' }
   const next = normalizeStrategyInput(input, current)
   if (!next.name) return { error: '请填写策略名称' }
+  if (!next.source && !id) return { error: '请选择版权' }
   if (id) {
     const enableNow = next.enabled && !current.enabled
     d.prepare(
       `UPDATE novel_auto_strategies SET
-         name = ?, enabled = ?, interval_minutes = ?, dianzhong_dir = ?, fanqie_dir = ?,
+         name = ?, source = ?, enabled = ?, interval_minutes = ?, dianzhong_dir = ?, fanqie_dir = ?,
          dianzhong_channel_id = ?, fanqie_channel_id = ?,
          dianzhong_launch_strategy_id = ?, fanqie_launch_strategy_id = ?,
-         convert_md5 = ?, link_per_minute = ?, product_library_mode = ?, product_platform_id = ?,
+         convert_md5 = ?, link_per_minute = ?, book_concurrency = ?, product_library_mode = ?, product_platform_id = ?,
          next_check_at = CASE WHEN ? = 1 THEN datetime('now') ELSE next_check_at END,
          updated_at = datetime('now')
        WHERE id = ?`,
-    ).run(
+    )    .run(
       next.name,
+      next.source,
       next.enabled,
       next.intervalMinutes,
       next.dianzhongDir,
@@ -262,26 +302,31 @@ function saveStrategy(input, id) {
       next.fanqieLaunchStrategyId,
       next.convertMd5,
       next.linkPerMinute,
+      next.bookConcurrency,
       next.productLibraryMode,
       next.productPlatformId,
       enableNow ? 1 : 0,
       id,
     )
-    if (enableNow) releaseHeldRuns(id)
-    return mapStrategy(getStrategyRow(id))
+    const saved = mapStrategy(getStrategyRow(id))
+    rememberActive(saved)
+    if (saved && saved.enabled) absorbPending()
+    else pauseStrategyBooks(id)
+    return saved
   }
   const info = d
     .prepare(
       `INSERT INTO novel_auto_strategies (
-         name, enabled, interval_minutes, dianzhong_dir, fanqie_dir,
+         name, source, enabled, interval_minutes, dianzhong_dir, fanqie_dir,
          dianzhong_channel_id, fanqie_channel_id,
          dianzhong_launch_strategy_id, fanqie_launch_strategy_id,
-         convert_md5, link_per_minute, product_library_mode, product_platform_id,
+         convert_md5, link_per_minute, book_concurrency, product_library_mode, product_platform_id,
          next_check_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 1 THEN datetime('now') ELSE '' END, datetime('now'))`,
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 1 THEN datetime('now') ELSE '' END, datetime('now'))`,
     )
     .run(
       next.name,
+      next.source,
       next.enabled,
       next.intervalMinutes,
       next.dianzhongDir,
@@ -292,20 +337,15 @@ function saveStrategy(input, id) {
       next.fanqieLaunchStrategyId,
       next.convertMd5,
       next.linkPerMinute,
+      next.bookConcurrency,
       next.productLibraryMode,
       next.productPlatformId,
       next.enabled,
     )
-  return mapStrategy(getStrategyRow(Number(info.lastInsertRowid)))
-}
-
-function releaseHeldRuns(strategyId) {
-  database()
-    .prepare(
-      `UPDATE novel_auto_runs SET status = 'queued', message = '策略已开启', updated_at = datetime('now')
-       WHERE strategy_id = ? AND status = 'held'`,
-    )
-    .run(strategyId)
+  const saved = mapStrategy(getStrategyRow(Number(info.lastInsertRowid)))
+  rememberActive(saved)
+  if (saved && saved.enabled) absorbPending()
+  return saved
 }
 
 function removeStrategy(id) {
@@ -317,6 +357,7 @@ function removeStrategy(id) {
     .get(id).n
   if (active) return { error: '这条策略还有未完成的任务' }
   d.prepare('DELETE FROM novel_auto_strategies WHERE id = ?').run(id)
+  clearActiveIf(id)
   return { id: Number(id) }
 }
 
@@ -348,6 +389,8 @@ function options() {
     dianzhongChannels: dianzhong.listChannels(),
     fanqieChannels: changdu.listChannels(),
     agentToken: agentToken(),
+    activeDianzhong: (activeStrategy('dianzhong') || {}).id || 0,
+    activeFanqie: (activeStrategy('fanqie') || {}).id || 0,
     steps: Object.entries(STEP_LABEL).map(([value, label]) => ({ value, label })),
   }
 }
@@ -402,14 +445,18 @@ function parseSheetBooks(input) {
     seen.add(bookId)
     const mark = cell(row, ['投放标记'])
     const count = planCount(cell(row, ['目前在投条数', '在投条数']))
+    const materials = extractUrls(row)
+    const sheetCount = planCount(cell(row, ['爆款素材数量']))
     books.push({
       bookName: name,
       externalBookId: bookId,
       store: cell(row, ['书城']),
+      dramaName: cell(row, ['对应漫剧名称', '漫剧名称']),
       mark,
       planCount: count,
       isNew: isNewBook(mark, count),
-      materials: extractUrls(row),
+      materials,
+      materialCount: sheetCount == null ? materials.length : sheetCount,
     })
   }
   return books
@@ -470,6 +517,7 @@ function bookBlocked(source, externalBookId) {
     )
     .get(source, externalBookId)
   if (!row) return ''
+  if (row.run_status === 'held' && row.status === 'pending') return '已在待执行'
   if (row.run_status === 'queued' || row.run_status === 'running') {
     if (row.status !== 'failed' && row.status !== 'skipped') return '已在任务中'
   }
@@ -488,21 +536,16 @@ function createRun(strategy, source, filePath, userId, extras = {}) {
   }
   const enabled = Number(strategy.enabled) === 1 || strategy.enabled === true
   const rows = []
+  let skipped = 0
   for (const book of parsed) {
     const store = book.store || (key === 'fanqie' ? '番茄常读' : '点众')
     if (!book.isNew) {
-      rows.push({
-        book,
-        store,
-        step: 'done',
-        status: 'skipped',
-        message: '已在投，不处理',
-      })
+      skipped += 1
       continue
     }
     const reason = bookBlocked(key, book.externalBookId)
     if (reason) {
-      rows.push({ book, store, step: 'done', status: 'skipped', message: reason })
+      skipped += 1
       continue
     }
     rows.push({
@@ -510,11 +553,10 @@ function createRun(strategy, source, filePath, userId, extras = {}) {
       store,
       step: 'import',
       status: 'pending',
-      message: '等待处理',
+      message: '等待执行',
     })
   }
-  const fresh = rows.filter((row) => row.status === 'pending')
-  const skipped = rows.length - fresh.length
+  const fresh = rows
   let status = 'done'
   let message = skipped ? `没有要处理的新书，跳过 ${skipped} 本` : '表格里没有新书'
   if (fresh.length) {
@@ -544,8 +586,8 @@ function createRun(strategy, source, filePath, userId, extras = {}) {
   }
   const ins = d.prepare(
     `INSERT INTO novel_auto_books (
-       run_id, source, book_name, external_book_id, store, step, status, message, materials_json, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
+       run_id, source, book_name, external_book_id, store, drama_name, material_count, step, status, message, materials_json, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
   )
   for (const row of rows) {
     ins.run(
@@ -554,6 +596,8 @@ function createRun(strategy, source, filePath, userId, extras = {}) {
       row.book.bookName,
       row.book.externalBookId,
       row.store,
+      row.book.dramaName || '',
+      Number(row.book.materialCount) || 0,
       row.step,
       row.status,
       row.message,
@@ -583,7 +627,7 @@ function intakeSheet(input, userId) {
   const strategy =
     (input && input.strategyId && getStrategyRow(input.strategyId)) ||
     database().prepare('SELECT * FROM novel_auto_strategies ORDER BY id LIMIT 1').get()
-  if (!strategy) return { error: '还没有策略配置，请先到策略配置页保存' }
+  if (!strategy) return { error: '还没有策略，请先到策略页保存' }
   const day = novelImport.todayLocal()
   const dir = path.join(SHEET_DIR, source, day)
   fs.mkdirSync(dir, { recursive: true })
@@ -678,6 +722,479 @@ function startRun(input, userId) {
   return createRun(mapStrategy(strategy), source, filePath, userId)
 }
 
+function previewBooks(books, source) {
+  const key = sourceOf(source)
+  return books.map((book) => ({
+    bookName: book.bookName,
+    externalBookId: book.externalBookId,
+    store: book.store || (key === 'fanqie' ? '番茄常读' : '点众'),
+    copyright: copyrightOf(key),
+    dramaName: book.dramaName || '',
+    materialCount: Number(book.materialCount) || (book.materials || []).length,
+    materials: book.materials || [],
+    isNew: !!book.isNew,
+    mark: book.mark || (book.isNew ? '新书' : '已在投'),
+    blocked: bookBlocked(key, book.externalBookId),
+  }))
+}
+
+function previewSheet(input) {
+  const buffer = input && input.buffer
+  if (!Buffer.isBuffer(buffer) || !buffer.length) return { error: '请上传 xlsx 表格' }
+  let parsed
+  try {
+    parsed = parseSheetBooks(buffer)
+  } catch (e) {
+    return { error: `表格读不了：${e.message || e}` }
+  }
+  const books = previewBooks(parsed, input && input.source)
+  const fresh = books.filter((book) => book.isNew).length
+  return { books, total: parsed.length, fresh, skipped: books.length - fresh }
+}
+
+function bookWhere(status) {
+  if (status === 'pending') return `r.status = 'held' AND b.status = 'pending'`
+  if (status === 'doing') return `b.status NOT IN ('failed', 'done', 'skipped', 'stopped') AND NOT (r.status = 'held' AND b.status = 'pending')`
+  if (status === 'failed') return `b.status = 'failed'`
+  if (status === 'done') return `b.status = 'done'`
+  return `b.status != 'skipped'`
+}
+
+function listBooks(query) {
+  const page = Math.max(1, parseInt(query && query.pageNo, 10) || 1)
+  const pageSize = Math.min(100, Math.max(1, parseInt(query && query.pageSize, 10) || 50))
+  const source = query && query.source ? sourceOf(query.source) : ''
+  let status = String((query && (query.status || query.scope)) || '').trim()
+  if (status === 'progress') status = 'all'
+  if (!['pending', 'doing', 'failed', 'done', 'all'].includes(status)) status = 'all'
+  const sourceSql = source ? ' AND b.source = ?' : ''
+  const args = source ? [source] : []
+  const d = database()
+  const countsRow = d.prepare(
+    `SELECT
+       SUM(CASE WHEN r.status = 'held' AND b.status = 'pending' THEN 1 ELSE 0 END) AS pending,
+       SUM(CASE WHEN b.status NOT IN ('failed', 'done', 'skipped', 'stopped') AND NOT (r.status = 'held' AND b.status = 'pending') THEN 1 ELSE 0 END) AS doing,
+       SUM(CASE WHEN b.status = 'failed' THEN 1 ELSE 0 END) AS failed,
+       SUM(CASE WHEN b.status = 'done' THEN 1 ELSE 0 END) AS done
+     FROM novel_auto_books b
+     JOIN novel_auto_runs r ON r.id = b.run_id
+     WHERE b.status != 'skipped'${sourceSql}`,
+  ).get(...args)
+  const counts = {
+    pending: Number(countsRow && countsRow.pending) || 0,
+    doing: Number(countsRow && countsRow.doing) || 0,
+    failed: Number(countsRow && countsRow.failed) || 0,
+    done: Number(countsRow && countsRow.done) || 0,
+  }
+  counts.all = counts.pending + counts.doing + counts.failed + counts.done
+  const where = bookWhere(status)
+  const total = d.prepare(
+    `SELECT COUNT(*) AS n FROM novel_auto_books b JOIN novel_auto_runs r ON r.id = b.run_id WHERE ${where}${sourceSql}`,
+  ).get(...args).n
+  const list = d.prepare(
+    `SELECT b.*, r.status AS run_status, s.name AS strategy_name
+     FROM novel_auto_books b
+     JOIN novel_auto_runs r ON r.id = b.run_id
+     LEFT JOIN novel_auto_strategies s ON s.id = r.strategy_id
+     WHERE ${where}${sourceSql}
+     ORDER BY b.id DESC LIMIT ? OFFSET ?`,
+  ).all(...args, pageSize, (page - 1) * pageSize).map((row) => {
+    const book = mapBook(row)
+    book.runStatus = row.run_status || ''
+    book.phase = phaseOf(row)
+    return book
+  })
+  return { list, total, counts, status }
+}
+
+function urlsIn(value) {
+  if (Array.isArray(value)) {
+    return value.flatMap((item) => urlsIn(item))
+  }
+  const found = String(value || '').match(/https?:\/\/[^\s"'<>\\]+/gi) || []
+  const seen = new Set()
+  const urls = []
+  for (const raw of found) {
+    const url = String(raw).replace(/[.,;，。]+$/, '').trim()
+    if (!url || seen.has(url)) continue
+    seen.add(url)
+    urls.push(url)
+  }
+  return urls
+}
+
+function flagNew(book) {
+  if (!book || typeof book !== 'object') return true
+  if (book.isNew === false || book.isNew === 0 || book.is_new === false || book.is_new === 0) return false
+  if (book.isNew === true || book.isNew === 1 || book.is_new === true || book.is_new === 1) return true
+  if (book.mark) return isNewBook(book.mark, planCount(book.planCount))
+  return true
+}
+
+function normalizeIncoming(book, source) {
+  if (!book || typeof book !== 'object') return null
+  const bookName = String(book.bookName || book.book_name || book.name || '').trim()
+  const externalBookId = String(book.externalBookId || book.external_book_id || book.bookId || book.book_id || '').trim()
+  if (!bookName || !externalBookId) return null
+  const materials = urlsIn(book.materials || book.links || [])
+  let materialCount = planCount(book.materialCount != null ? book.materialCount : book.material_count)
+  if (materialCount == null) materialCount = materials.length
+  const key = sourceOf(source)
+  return {
+    bookName,
+    externalBookId,
+    dramaName: String(book.dramaName || book.drama_name || '').trim(),
+    store: String(book.store || '').trim() || (key === 'fanqie' ? '番茄常读' : '点众'),
+    materials,
+    materialCount,
+    isNew: flagNew(book),
+  }
+}
+
+function inboxRun(d, strategyId, source, userId) {
+  const existing = d.prepare(
+    `SELECT id, strategy_id FROM novel_auto_runs WHERE source = ? AND status = 'held' ORDER BY id DESC LIMIT 1`,
+  ).get(source)
+  if (existing) {
+    if (strategyId && Number(existing.strategy_id) !== Number(strategyId)) {
+      d.prepare(`UPDATE novel_auto_runs SET strategy_id = ?, updated_at = datetime('now') WHERE id = ?`).run(strategyId, existing.id)
+    }
+    return existing.id
+  }
+  const info = d
+    .prepare(
+      `INSERT INTO novel_auto_runs (strategy_id, source, xlsx_path, file_mark, filename, status, new_count, message, user_id, updated_at)
+       VALUES (?, ?, '', '', '', 'held', 0, '待执行', ?, datetime('now'))`,
+    )
+    .run(strategyId || 0, source, Number(userId) || 0)
+  return Number(info.lastInsertRowid)
+}
+
+function addPendingBooks(input, userId) {
+  ensureDefaultStrategy()
+  const source = sourceOf(input && input.source)
+  const raw = Array.isArray(input && input.books) ? input.books : []
+  if (!raw.length) return { error: '没有要加入的书' }
+  const strategy = database().prepare('SELECT id FROM novel_auto_strategies ORDER BY enabled DESC, id LIMIT 1').get()
+  const d = database()
+  const added = []
+  const skipped = []
+  const seen = new Set()
+  const insert = d.prepare(
+    `INSERT INTO novel_auto_books (
+       run_id, source, book_name, external_book_id, store, drama_name, material_count, is_new, step, status, message, materials_json, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'import', 'pending', '等待执行', ?, datetime('now'))`,
+  )
+  const tx = d.transaction(() => {
+    const runId = inboxRun(d, strategy && strategy.id, source, userId)
+    for (const item of raw) {
+      const book = normalizeIncoming(item, source)
+      if (!book) {
+        skipped.push({ bookName: '', externalBookId: '', reason: '缺少书名或书籍 ID' })
+        continue
+      }
+      if (seen.has(book.externalBookId)) {
+        skipped.push({ bookName: book.bookName, externalBookId: book.externalBookId, reason: '本次重复' })
+        continue
+      }
+      seen.add(book.externalBookId)
+      const reason = bookBlocked(source, book.externalBookId)
+      if (reason) {
+        skipped.push({ bookName: book.bookName, externalBookId: book.externalBookId, reason })
+        continue
+      }
+      const info = insert.run(
+        runId,
+        source,
+        book.bookName,
+        book.externalBookId,
+        book.store,
+        book.dramaName,
+        book.materialCount,
+        book.isNew ? 1 : 0,
+        JSON.stringify(book.materials),
+      )
+      added.push({ id: Number(info.lastInsertRowid), bookName: book.bookName, externalBookId: book.externalBookId, isNew: book.isNew })
+    }
+    const count = d.prepare(`SELECT COUNT(*) AS n FROM novel_auto_books WHERE run_id = ? AND status = 'pending'`).get(runId).n
+    d.prepare(`UPDATE novel_auto_runs SET new_count = ?, message = ?, updated_at = datetime('now') WHERE id = ?`).run(
+      count,
+      `待执行 ${count} 本`,
+      runId,
+    )
+  })
+  tx()
+  const taken = absorbPending()
+  return { added: added.length, skipped, queued: taken.started || 0, books: added }
+}
+
+function queuedRunFor(d, strategyId, source) {
+  const existing = d.prepare(
+    `SELECT id FROM novel_auto_runs
+     WHERE strategy_id = ? AND source = ? AND status IN ('queued', 'running')
+     ORDER BY id DESC LIMIT 1`,
+  ).get(strategyId, source)
+  if (existing) return existing.id
+  const info = d
+    .prepare(
+      `INSERT INTO novel_auto_runs (strategy_id, source, xlsx_path, file_mark, filename, status, new_count, message, user_id, updated_at)
+       VALUES (?, ?, '', '', '', 'queued', 0, '排队执行', 0, datetime('now'))`,
+    )
+    .run(strategyId, source)
+  return Number(info.lastInsertRowid)
+}
+
+function settleHeldRuns(d) {
+  const held = d.prepare(`SELECT id FROM novel_auto_runs WHERE status = 'held'`).all()
+  for (const run of held) {
+    const left = d.prepare(`SELECT COUNT(*) AS n FROM novel_auto_books WHERE run_id = ? AND status = 'pending'`).get(run.id).n
+    if (left) {
+      d.prepare(`UPDATE novel_auto_runs SET new_count = ?, message = ?, updated_at = datetime('now') WHERE id = ?`).run(left, `待执行 ${left} 本`, run.id)
+    } else {
+      d.prepare(
+        `UPDATE novel_auto_runs SET status = 'done', new_count = 0, message = '书已开始执行', finished_at = datetime('now'), updated_at = datetime('now') WHERE id = ?`,
+      ).run(run.id)
+    }
+  }
+}
+
+function enabledStrategies() {
+  return database()
+    .prepare(`SELECT * FROM novel_auto_strategies WHERE enabled = 1 ORDER BY id`)
+    .all()
+    .map((row) => ({ id: row.id, source: strategySource(row), copyright: strategySource(row) ? copyrightOf(strategySource(row)) : '' }))
+}
+
+function activeKey(source) {
+  return sourceOf(source) === 'fanqie' ? 'novel_auto_active_fanqie' : 'novel_auto_active_dianzhong'
+}
+
+function activeStrategy(source) {
+  const side = sourceOf(source)
+  const list = database()
+    .prepare(`SELECT * FROM novel_auto_strategies WHERE enabled = 1 ORDER BY id`)
+    .all()
+    .map(mapStrategy)
+    .filter((item) => !item.source || item.source === side)
+  const saved = Number(db.getAppSetting(activeKey(side), '')) || 0
+  const hit = list.find((item) => item.id === saved)
+  if (hit) return hit
+  if (list.length === 1) {
+    db.setAppSetting(activeKey(side), String(list[0].id))
+    return list[0]
+  }
+  return null
+}
+
+function clearActiveIf(strategyId) {
+  for (const side of ['dianzhong', 'fanqie']) {
+    if (Number(db.getAppSetting(activeKey(side), '')) === Number(strategyId)) {
+      db.setAppSetting(activeKey(side), '')
+    }
+  }
+}
+
+function rememberActive(saved) {
+  if (!saved) return
+  if (!saved.enabled) {
+    clearActiveIf(saved.id)
+    return
+  }
+  const sides = saved.source ? [saved.source] : ['dianzhong', 'fanqie']
+  for (const side of sides) {
+    const currentId = Number(db.getAppSetting(activeKey(side), '')) || 0
+    const current = currentId ? mapStrategy(getStrategyRow(currentId)) : null
+    const usable = current && current.enabled && (!current.source || current.source === side)
+    if (!usable) db.setAppSetting(activeKey(side), String(saved.id))
+  }
+}
+
+function setActiveStrategy(source, strategyId) {
+  const side = sourceOf(source)
+  const row = mapStrategy(getStrategyRow(strategyId))
+  if (!row) return { error: '策略不存在' }
+  if (!row.enabled) return { error: '请先打开这条策略' }
+  if (row.source && row.source !== side) return { error: `这条策略是${row.copyright}的，不能接${copyrightOf(side)}的书` }
+  db.setAppSetting(activeKey(side), String(row.id))
+  const taken = absorbPending()
+  return { source: side, strategyId: row.id, strategyName: row.name, started: taken.started || 0 }
+}
+
+function strategiesForBook(strategies, bookSource) {
+  const active = activeStrategy(bookSource)
+  if (!active) return []
+  if (strategies && strategies.length && !strategies.some((item) => item.id === active.id)) return []
+  return [active]
+}
+
+function claimPendingBooks(strategies, source) {
+  const pool = strategies || []
+  if (!pool.length) return { error: '请先打开至少一条策略' }
+  const side = source ? sourceOf(source) : ''
+  const d = database()
+  const books = d.prepare(
+    `SELECT b.id, b.source FROM novel_auto_books b
+     JOIN novel_auto_runs r ON r.id = b.run_id
+     WHERE r.status = 'held' AND b.status = 'pending'
+     ORDER BY b.id`,
+  ).all().filter((book) => !side || book.source === side)
+  if (!books.length) return { error: '没有待执行的书' }
+  const move = d.prepare(
+    `UPDATE novel_auto_books SET run_id = ?, message = '排队等待', updated_at = datetime('now') WHERE id = ?`,
+  )
+  let started = 0
+  let skipped = 0
+  const used = new Set()
+  const cursor = { dianzhong: 0, fanqie: 0 }
+  const tx = d.transaction(() => {
+    for (const book of books) {
+      const targets = strategiesForBook(pool, book.source)
+      if (!targets.length) {
+        skipped += 1
+        continue
+      }
+      const key = sourceOf(book.source)
+      const strategy = targets[cursor[key] % targets.length]
+      cursor[key] += 1
+      move.run(queuedRunFor(d, strategy.id, book.source), book.id)
+      used.add(strategy.id)
+      started += 1
+    }
+    if (started) settleHeldRuns(d)
+  })
+  tx()
+  if (!started) return { error: '没有能接这些书的策略，点众和番茄要各自配一条' }
+  return { started, skipped, strategies: used.size, status: 'queued' }
+}
+
+function absorbPending() {
+  const enabled = enabledStrategies()
+  if (!enabled.length) return { started: 0, skipped: 0 }
+  const result = claimPendingBooks(enabled)
+  if (result.error) return { started: 0, skipped: 0 }
+  return result
+}
+
+function pauseStrategyBooks(strategyId) {
+  const rows = database()
+    .prepare(
+      `SELECT b.id, b.launch_task_id, b.step
+       FROM novel_auto_books b
+       JOIN novel_auto_runs r ON r.id = b.run_id
+       WHERE r.strategy_id = ?
+         AND r.status IN ('queued', 'running')
+         AND b.status IN ('pending', 'waiting', 'running')`,
+    )
+    .all(strategyId)
+  for (const row of rows) {
+    if (row.step === 'launch' && row.launch_task_id) {
+      try {
+        launch.stopTask(row.launch_task_id)
+      } catch (e) {
+        /* 搭建已经结束 */
+      }
+      patchBook(row.id, { status: 'stopped', message: '策略已关闭，搭建已停止' })
+    }
+  }
+  database()
+    .prepare(
+      `UPDATE novel_auto_books
+       SET message = '策略已关闭，暂停', updated_at = datetime('now')
+       WHERE status IN ('pending', 'waiting')
+         AND run_id IN (
+           SELECT id FROM novel_auto_runs WHERE strategy_id = ? AND status IN ('queued', 'running')
+         )`,
+    )
+    .run(strategyId)
+}
+
+function startPending(input) {
+  const raw = input && typeof input === 'object' ? input : {}
+  const wanted = Number(raw.strategyId) || 0
+  const enabled = enabledStrategies()
+  if (!enabled.length) return { error: '请先打开至少一条策略' }
+  const targets = wanted ? enabled.filter((row) => Number(row.id) === wanted) : enabled
+  if (!targets.length) return { error: '这条策略还没打开' }
+  return claimPendingBooks(targets, raw.source)
+}
+
+function startBook(id, strategyId) {
+  const d = database()
+  const row = d.prepare(
+    `SELECT b.*, r.status AS run_status FROM novel_auto_books b JOIN novel_auto_runs r ON r.id = b.run_id WHERE b.id = ?`,
+  ).get(id)
+  if (!row) return { error: '这本书不在列表里' }
+  if (row.run_status !== 'held' || row.status !== 'pending') return { error: '这本书已经在执行' }
+  const enabled = enabledStrategies()
+  if (!enabled.length) return { error: '请先打开至少一条策略' }
+  const wanted = Number(strategyId) || 0
+  const matched = strategiesForBook(wanted ? enabled.filter((item) => Number(item.id) === wanted) : enabled, row.source)
+  const target = matched[0]
+  if (!target) return { error: `请先在拉书页选定一条${copyrightOf(row.source)}策略` }
+  const tx = d.transaction(() => {
+    const runId = queuedRunFor(d, target.id, row.source)
+    d.prepare(`UPDATE novel_auto_books SET run_id = ?, message = '排队等待', updated_at = datetime('now') WHERE id = ?`).run(runId, row.id)
+    settleHeldRuns(d)
+  })
+  tx()
+  return { id: Number(id), strategyId: target.id, status: 'queued' }
+}
+
+function stopSource(source) {
+  const key = sourceOf(source)
+  const rows = database()
+    .prepare(
+      `SELECT b.id FROM novel_auto_books b
+       JOIN novel_auto_runs r ON r.id = b.run_id
+       WHERE b.source = ? AND r.status IN ('queued', 'running')
+         AND b.status IN ('pending', 'waiting', 'running')`,
+    )
+    .all(key)
+  let stopped = 0
+  for (const row of rows) {
+    const result = stopBook(row.id)
+    if (!result.error) stopped += 1
+  }
+  return { stopped }
+}
+
+function stopBook(id) {
+  const d = database()
+  const row = d.prepare(
+    `SELECT b.*, r.status AS run_status FROM novel_auto_books b JOIN novel_auto_runs r ON r.id = b.run_id WHERE b.id = ?`,
+  ).get(id)
+  if (!row) return { error: '这本书不在列表里' }
+  if (row.status === 'done') return { error: '这本书已经完成' }
+  if (row.status === 'stopped' || row.status === 'skipped') return { error: '这本书已经停了' }
+  if (row.run_status === 'held' && row.status === 'pending') return { error: '还没开始，可以移出' }
+  if (row.launch_task_id) {
+    try {
+      launch.stopTask(row.launch_task_id)
+    } catch (e) {
+      /* 搭建任务已经结束时忽略 */
+    }
+  }
+  patchBook(id, { status: 'stopped', message: '已手动停止' })
+  finishIfIdle(row.run_id)
+  return { id: Number(id), status: 'stopped' }
+}
+
+function removePendingBook(id) {
+  const d = database()
+  const row = d.prepare('SELECT * FROM novel_auto_books WHERE id = ?').get(id)
+  if (!row) return { error: '这本书不在列表里' }
+  const run = d.prepare('SELECT status FROM novel_auto_runs WHERE id = ?').get(row.run_id)
+  if (!run || run.status !== 'held' || row.status !== 'pending') return { error: '这本书已经开始执行' }
+  d.prepare('DELETE FROM novel_auto_books WHERE id = ?').run(id)
+  const count = d.prepare(`SELECT COUNT(*) AS n FROM novel_auto_books WHERE run_id = ? AND status = 'pending'`).get(row.run_id).n
+  d.prepare(`UPDATE novel_auto_runs SET new_count = ?, message = ?, updated_at = datetime('now') WHERE id = ?`).run(
+    count,
+    count ? `待执行 ${count} 本` : '待执行',
+    row.run_id,
+  )
+  return { id: Number(id) }
+}
+
 function listRuns(query) {
   const page = Math.max(1, parseInt(query && query.pageNo, 10) || 1)
   const pageSize = Math.min(50, Math.max(1, parseInt(query && query.pageSize, 10) || 20))
@@ -726,22 +1243,33 @@ function retryBook(id) {
   const row = d.prepare('SELECT * FROM novel_auto_books WHERE id = ?').get(id)
   if (!row) return { error: '这本书不在任务里' }
   const step = row.step === 'done' ? 'launch' : row.step || 'import'
+  const again = step === 'upload'
   d.prepare(
     `UPDATE novel_auto_books
-     SET status = 'pending', step = ?, message = '准备重试', launch_task_id = CASE WHEN ? = 'launch' THEN 0 ELSE launch_task_id END,
+     SET status = ?, step = ?, message = ?, worker_name = '',
+         upload_ok = CASE WHEN ? = 1 THEN 0 ELSE upload_ok END,
+         upload_fail = CASE WHEN ? = 1 THEN 0 ELSE upload_fail END,
+         upload_total = CASE WHEN ? = 1 THEN 0 ELSE upload_total END,
+         launch_task_id = CASE WHEN ? = 'launch' THEN 0 ELSE launch_task_id END,
          updated_at = datetime('now')
      WHERE id = ?`,
-  ).run(step, step, id)
+  ).run(again ? 'waiting' : 'pending', step, again ? '等待下载器重新领取' : '准备重试', again ? 1 : 0, again ? 1 : 0, again ? 1 : 0, step, id)
   d.prepare(
     `UPDATE novel_auto_runs SET status = 'queued', finished_at = NULL, message = '继续执行', updated_at = datetime('now') WHERE id = ?`,
   ).run(row.run_id)
   return mapBook(d.prepare('SELECT * FROM novel_auto_books WHERE id = ?').get(id))
 }
 
+function bookStopped(id) {
+  const row = database().prepare('SELECT status FROM novel_auto_books WHERE id = ?').get(id)
+  return !row || row.status === 'stopped' || row.status === 'skipped'
+}
+
 function patchBook(id, fields) {
   const d = database()
   const row = d.prepare('SELECT * FROM novel_auto_books WHERE id = ?').get(id)
   if (!row) return
+  if ((row.status === 'stopped' || row.status === 'skipped') && !fields.force) return
   const detail = fields.detail ? JSON.stringify({ ...parseDetail(row.detail_json), ...fields.detail }) : row.detail_json
   d.prepare(
     `UPDATE novel_auto_books SET
@@ -832,16 +1360,38 @@ async function doLinks(book, strategy) {
     patchBook(book.id, { status: 'failed', message: e.message || '打链接失败' })
     return
   }
+  if (bookStopped(book.id)) return
   if (result.error && !result.created) {
     patchBook(book.id, { status: 'failed', message: result.error, localBookId: result.localBookId || book.local_book_id })
     return
   }
   const warn = (result.warnings || []).join('；')
+  const localBookId = result.localBookId || book.local_book_id
+  const full = result.planned && !result.created && result.skipped === result.planned
+  if (full && result.alreadyReady && !result.monitorMissing) {
+    patchBook(book.id, {
+      localBookId,
+      step: 'upload',
+      status: 'waiting',
+      message: '每个充值模板都已有链接，跳过打链接',
+    })
+    return
+  }
+  if (full) {
+    patchBook(book.id, {
+      localBookId,
+      step: 'refresh',
+      status: 'pending',
+      message: '每个充值模板都已有链接，不再重复创建',
+      detail: { nextAt: 0 },
+    })
+    return
+  }
   patchBook(book.id, {
-    localBookId: result.localBookId || book.local_book_id,
+    localBookId,
     step: 'refresh',
     status: 'pending',
-    message: `新建 ${result.created || 0} 条，跳过 ${result.skipped || 0} 条${warn ? `。${warn}` : ''}`,
+    message: `新建 ${result.created || 0} 条，已有 ${result.skipped || 0} 条跳过${warn ? `。${warn}` : ''}`,
     detail: { nextAt: 0 },
   })
 }
@@ -958,7 +1508,9 @@ async function doLaunch(book, run, strategy) {
       patchBook(book.id, {
         step: 'done',
         status: 'done',
-        message: task.status === 'partial' ? `搭建完成，有失败 ${task.failed || 0}` : '搭建完成',
+        message: task.status === 'partial'
+          ? `搭建完成，有失败 ${task.failed || 0}，已记在任务记录 #${book.launch_task_id}`
+          : `搭建完成，已记在任务记录 #${book.launch_task_id}`,
       })
       return
     }
@@ -1000,11 +1552,22 @@ async function doLaunch(book, run, strategy) {
     tiers: plan.selectedTiers || [],
   }
   if (plan.suggestedAccountIds && plan.suggestedAccountIds.length) submitInput.advertiserIds = plan.suggestedAccountIds
+  if (bookStopped(book.id)) return
   let submitted
   try {
     submitted = await launch.submit(submitInput, run.user_id || 1)
   } catch (e) {
     patchBook(book.id, { status: 'failed', message: e.message || '搭建提交失败', platformId })
+    return
+  }
+  if (bookStopped(book.id)) {
+    if (submitted && submitted.id) {
+      try {
+        launch.stopTask(submitted.id)
+      } catch (e) {
+        /* 任务已结束 */
+      }
+    }
     return
   }
   if (submitted.error) {
@@ -1015,7 +1578,7 @@ async function doLaunch(book, run, strategy) {
     status: 'running',
     launchTaskId: submitted.id,
     platformId,
-    message: `已提交搭建 #${submitted.id}`,
+    message: `已创建投放任务，记在任务记录 #${submitted.id}`,
   })
 }
 
@@ -1023,7 +1586,7 @@ function finishIfIdle(runId) {
   const d = database()
   const rows = d.prepare('SELECT status FROM novel_auto_books WHERE run_id = ?').all(runId)
   if (!rows.length) return
-  if (rows.some((row) => !['done', 'failed', 'skipped'].includes(row.status))) return
+  if (rows.some((row) => !['done', 'failed', 'skipped', 'stopped'].includes(row.status))) return
   const failed = rows.filter((row) => row.status === 'failed').length
   const done = rows.filter((row) => row.status === 'done').length
   const status = done && failed ? 'done' : failed && !done ? 'failed' : 'done'
@@ -1034,7 +1597,7 @@ function finishIfIdle(runId) {
 }
 
 function bookOpen(row) {
-  return !['failed', 'done', 'skipped'].includes(row.status)
+  return !['failed', 'done', 'skipped', 'stopped'].includes(row.status)
 }
 
 function bookDue(row) {
@@ -1043,6 +1606,7 @@ function bookDue(row) {
 }
 
 async function advanceBook(book, run, strategy) {
+  if (bookStopped(book.id)) return
   touchRun(run.id, `${book.book_name} · ${STEP_LABEL[book.step] || book.step}`)
   if (book.step === 'import') {
     const localBookId = upsertBookOnly(book)
@@ -1118,24 +1682,52 @@ function reclaimStaleUploads() {
     .run()
 }
 
+async function tickStrategy(strategy) {
+  const limit = Math.min(5, Math.max(1, Number(strategy.bookConcurrency) || 1))
+  const runs = database()
+    .prepare(`SELECT * FROM novel_auto_runs WHERE strategy_id = ? AND status IN ('queued', 'running') ORDER BY id`)
+    .all(strategy.id)
+  let advanced = 0
+  for (const run of runs) {
+    if (advanced >= limit) return
+    if (run.status === 'queued') {
+      database().prepare(`UPDATE novel_auto_runs SET status = 'running', updated_at = datetime('now') WHERE id = ?`).run(run.id)
+      run.status = 'running'
+    }
+    const books = database().prepare('SELECT * FROM novel_auto_books WHERE run_id = ? ORDER BY id').all(run.id)
+    const launching = books.find((row) => row.step === 'launch' && row.status === 'running')
+    if (launching) {
+      await advanceBook(launching, run, strategy)
+      advanced += 1
+      finishIfIdle(run.id)
+      continue
+    }
+    const next = books.find((row) => {
+      if (!bookOpen(row) || row.step === 'upload') return false
+      if (row.step === 'refresh' || row.step === 'videos') return bookDue(row)
+      return row.step === 'import' || row.step === 'links' || row.step === 'launch'
+    })
+    if (next) {
+      await advanceBook(next, run, strategy)
+      advanced += 1
+    }
+    const waiting = books.filter((row) => bookOpen(row) && row.step === 'upload').length
+    if (waiting) touchRun(run.id, `等待上传器处理 ${waiting} 本书`)
+    finishIfIdle(run.id)
+  }
+}
+
 async function tick() {
   if (ticking) return
   ticking = true
   try {
     ensureDefaultStrategy()
     reclaimStaleUploads()
-    const enabled = database().prepare(`SELECT id FROM novel_auto_strategies WHERE enabled = 1`).all()
-    for (const row of enabled) releaseHeldRuns(row.id)
-    const active = database().prepare(`SELECT * FROM novel_auto_runs WHERE status = 'running' ORDER BY id LIMIT 1`).get()
-    let run = active
-    if (!run) {
-      run = database().prepare(`SELECT * FROM novel_auto_runs WHERE status = 'queued' ORDER BY id LIMIT 1`).get()
-      if (run) {
-        database().prepare(`UPDATE novel_auto_runs SET status = 'running', updated_at = datetime('now') WHERE id = ?`).run(run.id)
-        run.status = 'running'
-      }
+    absorbPending()
+    const rows = database().prepare(`SELECT * FROM novel_auto_strategies WHERE enabled = 1 ORDER BY id`).all()
+    for (const row of rows) {
+      await tickStrategy(mapStrategy(row))
     }
-    if (run) await tickRun(run)
   } catch (e) {
     console.error('[novel-auto] tick', e.message)
   } finally {
@@ -1265,6 +1857,15 @@ module.exports = {
   claimUploads,
   reportUpload,
   parseSheetBooks,
+  previewSheet,
+  listBooks,
+  addPendingBooks,
+  startPending,
+  setActiveStrategy,
+  startBook,
+  stopBook,
+  stopSource,
+  removePendingBook,
   intakeSheet,
   isNewBook,
   start,

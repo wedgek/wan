@@ -101,16 +101,14 @@
 import { ref, reactive, onMounted, onUnmounted, computed } from 'vue'
 import { Notification } from '@element-plus/icons-vue'
 import ThemeSwitch from '@/components/theme-switch/index.vue'
-import router, { addDynamicRoutes } from '@/router'
+import router from '@/router'
+import { refreshSessionPermission } from '@/router/permission'
 import { useAuthStore } from '@/stores/auth.js'
-import { useMenuStore } from '@/stores/menu.js'
 import { ElMessage } from 'element-plus'
 import { getStorage, setStorage, removeStorage } from '@/utils/storage.js'
 import { getTimeGreeting } from '@/utils/time.js'
-import { delay, markTransient, withTransientRetry } from '@/utils/requestError.js'
 
 const authStore = useAuthStore()
-const menuStore = useMenuStore()
 
 const year = computed(() => new Date().getFullYear())
 
@@ -192,28 +190,9 @@ const handleLogin = async () => {
       removeStorage('remember_password')
     }
 
-    let profileOk = true
-    try {
-      await Promise.race([
-        withTransientRetry(() => authStore.getUserInfo(), { retries: 0 }),
-        delay(5000).then(() => {
-          throw markTransient(new Error("获取用户信息超时"))
-        }),
-      ])
-    } catch (error) {
-      if (!authStore.isLoggedIn) throw error
-      profileOk = false
-    }
-
-    if (menuStore.menus?.length) {
-      addDynamicRoutes(menuStore.menus, { force: true })
-    }
-
-    if (profileOk) {
-      ElMessage.success(getTimeGreeting(authStore.user?.nickname))
-    } else {
-      ElMessage.warning('已登录。用户信息暂时没拉到，登录状态已保留')
-    }
+    ElMessage.success(getTimeGreeting())
+    // 登录接口已经成功。权限请求改到进首页之后，避免这条请求 Pending 时按钮一直转
+    void refreshSessionPermission({ notify: true })
     router.replace('/home')
   } catch (error) {
     console.log('handleLogin error:', error)

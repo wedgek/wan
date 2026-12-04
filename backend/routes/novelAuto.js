@@ -1,5 +1,5 @@
 /**
- * 新书自动任务：导入表格、策略配置、任务列表，以及给下载器的领取接口。
+ * 新书自动任务：拉书、策略配置、任务列表，以及给下载器的领取接口。
  */
 const express = require('express')
 const multer = require('multer')
@@ -99,6 +99,133 @@ router.post('/strategies/:id/check', requireAuth, (req, res) => {
   }
 })
 
+router.post('/preview', requireAuth, (req, res) => {
+  upload(req, res, (err) => {
+    if (err) return res.json(fail(400, '表格上传失败'))
+    try {
+      const file = req.file
+      if (!file || !file.buffer) return res.json(fail(400, '请上传 xlsx 表格'))
+      const result = auto.previewSheet({
+        source: (req.body && req.body.source) || req.query.source,
+        buffer: file.buffer,
+      })
+      if (result.error) return res.json(fail(400, result.error))
+      res.json(ok(result))
+    } catch (e) {
+      console.error('[novel-auto] preview', e.message)
+      res.json(fail(500, '读取表格失败'))
+    }
+  })
+})
+
+router.get('/books', requireAuth, (req, res) => {
+  try {
+    res.json(ok(auto.listBooks(req.query)))
+  } catch (e) {
+    console.error('[novel-auto] books', e.message)
+    res.json(fail(500, '读取书单失败'))
+  }
+})
+
+router.post('/books', requireAuth, (req, res) => {
+  try {
+    const result = auto.addPendingBooks(req.body || {}, req.userId)
+    if (result.error) return res.json(fail(400, result.error))
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[novel-auto] books add', e.message)
+    res.json(fail(500, '加入书单失败'))
+  }
+})
+
+router.post('/pending/start', requireAuth, (req, res) => {
+  try {
+    const result = auto.startPending(req.body || {})
+    if (result.error) return res.json(fail(400, result.error))
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[novel-auto] pending start', e.message)
+    res.json(fail(500, '开始执行失败'))
+  }
+})
+
+router.post('/active-strategy', requireAuth, (req, res) => {
+  try {
+    const body = req.body || {}
+    const result = auto.setActiveStrategy(body.source, body.strategyId)
+    if (result.error) return res.json(fail(400, result.error))
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[novel-auto] active strategy', e.message)
+    res.json(fail(500, '设置执行策略失败'))
+  }
+})
+
+router.post('/strategies/:id/start', requireAuth, (req, res) => {
+  try {
+    const result = auto.startPending({ strategyId: req.params.id })
+    if (result.error) return res.json(fail(400, result.error))
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[novel-auto] strategy start', e.message)
+    res.json(fail(500, '开始执行失败'))
+  }
+})
+
+router.post('/books/:id/start', requireAuth, (req, res) => {
+  try {
+    const result = auto.startBook(req.params.id, req.body && req.body.strategyId)
+    if (result.error) return res.json(fail(400, result.error))
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[novel-auto] book start', e.message)
+    res.json(fail(500, '开始失败'))
+  }
+})
+
+router.post('/books/stop', requireAuth, (req, res) => {
+  try {
+    const result = auto.stopSource((req.body && req.body.source) || req.query.source)
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[novel-auto] books stop', e.message)
+    res.json(fail(500, '停止失败'))
+  }
+})
+
+router.post('/books/:id/stop', requireAuth, (req, res) => {
+  try {
+    const result = auto.stopBook(req.params.id)
+    if (result.error) return res.json(fail(400, result.error))
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[novel-auto] book stop', e.message)
+    res.json(fail(500, '停止失败'))
+  }
+})
+
+router.post('/books/:id/remove', requireAuth, (req, res) => {
+  try {
+    const result = auto.removePendingBook(req.params.id)
+    if (result.error) return res.json(fail(400, result.error))
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[novel-auto] book remove', e.message)
+    res.json(fail(500, '移出失败'))
+  }
+})
+
+router.post('/agent/books', agentOrUser, (req, res) => {
+  try {
+    const result = auto.addPendingBooks(req.body || {}, req.userId || 1)
+    if (result.error) return res.json(fail(400, result.error))
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[novel-auto] agent books', e.message)
+    res.json(fail(500, '推入书单失败'))
+  }
+})
+
 router.post('/intake', requireAuth, (req, res) => {
   upload(req, res, (err) => {
     if (err) return res.json(fail(400, '表格上传失败'))
@@ -118,7 +245,7 @@ router.post('/intake', requireAuth, (req, res) => {
       res.json(ok(result))
     } catch (e) {
       console.error('[novel-auto] intake', e.message)
-      res.json(fail(500, '导入表格失败'))
+      res.json(fail(500, '拉书失败'))
     }
   })
 })

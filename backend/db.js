@@ -910,9 +910,9 @@ function ensureNovelMenus(dbi) {
     { parentId: launchId, name: '书籍', path: '/novel/books', component: 'novelBooks', icon: 'Notebook', sort: 5, perm: 'novel:books:list', visible: 0 },
     { parentId: launchId, name: '推广模板', path: '/novel/promo-templates', component: 'novelPromoTemplates', icon: 'Ticket', sort: 6, perm: 'novel:promo:list', visible: 0 },
     { parentId: launchId, name: '同步记录', path: '/novel/sync', component: 'novelSync', icon: 'Upload', sort: 7, perm: 'novel:sync:list', visible: 0 },
-    { parentId: autoId, name: '导入表格', path: '/novel/auto-intake', component: 'novelAutoIntake', icon: 'Upload', sort: 1, perm: 'novel:ocean-product:list', visible: 1 },
-    { parentId: autoId, name: '策略配置', path: '/novel/auto-strategies', component: 'novelAutoStrategies', icon: 'Collection', sort: 2, perm: 'novel:ocean-product:list', visible: 1 },
-    { parentId: autoId, name: '任务列表', path: '/novel/auto-tasks', component: 'novelAutoTasks', icon: 'List', sort: 3, perm: 'novel:ocean-product:list', visible: 1 },
+    { parentId: autoId, name: '拉书', path: '/novel/auto-tasks', component: 'novelAutoIntake', icon: 'Download', sort: 3, perm: 'novel:ocean-product:list', visible: 0 },
+    { parentId: autoId, name: '策略', path: '/novel/auto-strategies', component: 'novelAutoStrategies', icon: 'Collection', sort: 2, perm: 'novel:ocean-product:list', visible: 1 },
+    { parentId: autoId, name: '任务', path: '/novel/auto-tasks', component: 'novelAutoTasks', icon: 'List', sort: 1, perm: 'novel:ocean-product:list', visible: 1 },
   ]
   for (const page of pages) upsert({ ...page, type: 2 })
   dbi.prepare(`UPDATE menus SET name = '批量基建' WHERE path = '/novel/ocean-launch'`).run()
@@ -1488,6 +1488,11 @@ function ensureNovelSchema(dbi) {
   ensureColumn(dbi, 'novel_auto_runs', 'filename', "TEXT NOT NULL DEFAULT ''")
   ensureColumn(dbi, 'novel_auto_books', 'materials_json', "TEXT NOT NULL DEFAULT '[]'")
   ensureColumn(dbi, 'novel_auto_books', 'worker_name', "TEXT NOT NULL DEFAULT ''")
+  ensureColumn(dbi, 'novel_auto_books', 'drama_name', "TEXT NOT NULL DEFAULT ''")
+  ensureColumn(dbi, 'novel_auto_books', 'material_count', 'INTEGER NOT NULL DEFAULT 0')
+  ensureColumn(dbi, 'novel_auto_books', 'is_new', 'INTEGER NOT NULL DEFAULT 1')
+  ensureColumn(dbi, 'novel_auto_strategies', 'book_concurrency', 'INTEGER NOT NULL DEFAULT 1')
+  ensureColumn(dbi, 'novel_auto_strategies', 'source', "TEXT NOT NULL DEFAULT ''")
 }
 
 /** 对话等产品图：按用户隔离的产品库条目（多图 URL 存 JSON 数组） */

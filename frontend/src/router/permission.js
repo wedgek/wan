@@ -1,7 +1,6 @@
 import { useAuthStore } from "@/stores/auth"
 import { useMenuStore } from "@/stores/menu"
 import { addDynamicRoutes } from "@/router"
-import { ElMessage } from "element-plus"
 import { notifyBackendUnreachable, withTransientRetry } from "@/utils/requestError"
 
 let refreshPromise = null
@@ -45,6 +44,7 @@ export async function initPermission({ force = false } = {}) {
   } catch (error) {
     console.error("权限初始化失败:", error)
     if (!authStore.isLoggedIn) return
+    const { ElMessage } = await import("element-plus/es/components/message/index.mjs")
     ElMessage.error("刷新权限失败：" + (error?.message || "请稍后重试"))
   }
 

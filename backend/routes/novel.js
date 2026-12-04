@@ -2888,11 +2888,38 @@ async function autoCreateBookLinks(input) {
   }
   const existing = d
     .prepare(
-      `SELECT goods_batch_id FROM novel_promo_links
-       WHERE book_id = ? AND IFNULL(source, 'dianzhong') = ? AND status != 'inactive' AND goods_batch_id != ''`,
+      `SELECT name, goods_batch_id FROM novel_promo_links
+       WHERE book_id = ? AND IFNULL(source, 'dianzhong') = ? AND status != 'inactive'`,
     )
     .all(localBookId, source)
-  const have = new Set(existing.map((row) => String(row.goods_batch_id || '')))
+  const appLabel = source === 'changdu' ? ((changdu.findChannel(channelId) || {}).label || '') : ''
+  const covered = (tpl) => {
+    const batch = String(tpl.batch_id || '')
+    const tplName = String(tpl.name || '').trim()
+    const expected = source === 'changdu'
+      ? changdu.legalPromoName(changdu.publicConfigPromoName(tpl.name, appLabel))
+      : dianzhong.publicConfigPromoName(tpl.name)
+    return existing.some((row) => {
+      if (batch && String(row.goods_batch_id || '') === batch) return true
+      const name = String(row.name || '').trim()
+      if (!name) return false
+      if (expected && name === expected) return true
+      return Boolean(tplName && (name === tplName || name.endsWith(`-${tplName}`)))
+    })
+  }
+  if (templates.every((tpl) => covered(tpl))) {
+    const status = autoLinkStatus(localBookId, source, channelId)
+    return {
+      localBookId,
+      channelId,
+      created: 0,
+      skipped: templates.length,
+      planned: templates.length,
+      alreadyReady: !!status.ready,
+      monitorMissing: status.monitorMissing || 0,
+      warnings: [],
+    }
+  }
   const pause = input && typeof input.pause === 'function' ? input.pause : async () => {}
   let created = 0
   let skipped = 0
@@ -2909,7 +2936,7 @@ async function autoCreateBookLinks(input) {
     callbackConfigId = typeof resolved === 'string' && resolved ? resolved : '0'
   }
   for (const tpl of templates) {
-    if (have.has(String(tpl.batch_id))) {
+    if (covered(tpl)) {
       skipped += 1
       continue
     }

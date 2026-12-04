@@ -15,8 +15,14 @@ const router = createRouter({
   routes: staticRoutes,
 })
 
-// 已添加的动态路由名称（用于判断是否已注册 & 移除时使用）
+// 已添加的动态路由名称（用于移除）
 let addedRouteNames = []
+/**
+ * 这批菜单是否已经注册过。
+ * 不能用 addedRouteNames.length 判断：菜单若全部落在静态路由上，一个动态路由都不会加，
+ * 长度一直是 0，守卫就会每次 next(replace) ，页面无限重进。
+ */
+let dynamicRoutesReady = false
 
 function collectMenuComponentNames(menus, out = new Set()) {
   if (!menus?.length) return out
@@ -38,14 +44,13 @@ export function prefetchMenuRouteChunks(menus) {
 
 // 注册动态路由
 export const addDynamicRoutes = (menus, { force = false } = {}) => {
-  // 强制刷新：先移除旧路由
-  if (force && addedRouteNames.length) {
+  if (dynamicRoutesReady && !force) return
+
+  if (force) {
     addedRouteNames.forEach(name => router.removeRoute(name))
     addedRouteNames = []
+    dynamicRoutesReady = false
   }
-
-  // 已注册过，直接返回
-  if (addedRouteNames.length) return
 
   if (!menus?.length) return
 
@@ -103,6 +108,7 @@ export const addDynamicRoutes = (menus, { force = false } = {}) => {
   menus.forEach(menu => processMenu(menu))
 
   router.addRoute(notFoundRoute)
+  dynamicRoutesReady = true
   prefetchMenuRouteChunks(menus)
 }
 
@@ -110,6 +116,7 @@ export const addDynamicRoutes = (menus, { force = false } = {}) => {
 export const resetDynamicRoutes = () => {
   addedRouteNames.forEach(name => router.removeRoute(name))
   addedRouteNames = []
+  dynamicRoutesReady = false
   if (router.hasRoute(NOT_FOUND_NAME)) {
     router.removeRoute(NOT_FOUND_NAME)
   }
@@ -138,27 +145,32 @@ router.beforeEach(async (to, from, next) => {
     return next("/login")
   }
 
-  // 本地没有用户/菜单时才等权限接口；最多 5 秒，超时仍放行（可进静态 /home）
+  // 工作台这类已经注册的页面直接进。权限接口在后台拉，不挡登录
   if (!authStore.user || !menuStore.menus?.length) {
-    try {
-      await Promise.race([
-        withTransientRetry(() => authStore.getUserInfo(), { retries: 0 }),
-        delay(5000).then(() => {
-          throw markTransient(new Error("获取用户信息超时"))
-        }),
-      ])
-    } catch (error) {
-      console.error("获取用户信息失败:", error)
-      if (!authStore.isLoggedIn) {
-        NProgress.done()
-        return next("/login")
+    const routeReady = to.matched.some((record) => record.name && record.name !== NOT_FOUND_NAME)
+    if (routeReady) {
+      import("@/router/permission").then((m) => m.refreshSessionPermission({ notify: true }))
+    } else {
+      try {
+        await Promise.race([
+          withTransientRetry(() => authStore.getUserInfo(), { retries: 0 }),
+          delay(5000).then(() => {
+            throw markTransient(new Error("获取用户信息超时"))
+          }),
+        ])
+      } catch (error) {
+        console.error("获取用户信息失败:", error)
+        if (!authStore.isLoggedIn) {
+          NProgress.done()
+          return next("/login")
+        }
+        notifyBackendUnreachable()
       }
-      notifyBackendUnreachable()
     }
   }
 
-  // 注册动态路由（仅首次）
-  if (menuStore.menus?.length && !addedRouteNames.length) {
+  // 注册动态路由（仅首次）。注册完成后即使没有新增路由也不能再 replace，否则会无限重进
+  if (menuStore.menus?.length && !dynamicRoutesReady) {
     addDynamicRoutes(menuStore.menus)
     return next({ ...to, replace: true })
   }

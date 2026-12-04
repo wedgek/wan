@@ -494,16 +494,17 @@
 </template>
 
 <script setup name="novelOceanLaunch">
-import { useRouter } from "vue-router"
+import { useRoute, useRouter } from "vue-router"
 import request from "@/request"
 import { readCopyright, writeCopyright } from "../shared"
 import CzPagination from "@/components/cz-pagination/index.vue"
 
+const route = useRoute()
 const router = useRouter()
 const DEFAULT_TIERS = ["1.9", "2.9", "3.9", "9.9", "29.9", "39.9"]
 const BID_OF = { "1.9": "2.1", "2.9": "3.1", "3.9": "4.1", "9.9": "13", "29.9": "32", "39.9": "43" }
 const ACCOUNT_LIMIT = 500
-const tab = ref("task")
+const tab = ref(route.query.tab === "records" ? "records" : "task")
 const accounts = ref([])
 const strategies = ref([])
 const bidStrategies = ref([])
@@ -1627,6 +1628,13 @@ watch(tab, (value) => {
 onMounted(() => {
   loadOptions()
   document.addEventListener("visibilitychange", onPageVisibility)
+  const taskId = Number(route.query.task) || 0
+  if (tab.value === "records") {
+    loadTasks().finally(() => {
+      if (taskId) openTask({ id: taskId, failed: 0 })
+      else if (shouldPoll()) pollTask()
+    })
+  }
 })
 onBeforeUnmount(() => {
   stopPoll()

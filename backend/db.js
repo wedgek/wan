@@ -98,6 +98,32 @@ function shiftNaiveUtcClock(dbi, key, tables) {
   }
 }
 
+function fixNovelAutoCreatedDefaults(dbi) {
+  const key = 'time.novel_auto_created_default_v2'
+  try {
+    if (dbi.prepare('SELECT 1 FROM app_settings WHERE key = ?').get(key)) return
+    const fix = (table) => {
+      if (!dbi.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(table)) return
+      dbi
+        .prepare(
+          `UPDATE ${table}
+           SET created_at = datetime(created_at, '+8 hours')
+           WHERE created_at GLOB '????-??-?? ??:??:??'
+             AND updated_at GLOB '????-??-?? ??:??:??'
+             AND datetime(created_at, '+7 hours') <= datetime(updated_at)`,
+        )
+        .run()
+    }
+    dbi.transaction(() => {
+      fix('novel_auto_books')
+      fix('novel_auto_runs')
+      dbi.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, '1', datetime('now'))`).run(key)
+    })()
+  } catch (e) {
+    console.error('[db] novel auto created_at', e.message)
+  }
+}
+
 function shiftStoredUtcToBeijing(dbi) {
   const key = 'time.beijing_wall_v1'
   try {
@@ -1497,7 +1523,7 @@ function ensureNovelSchema(dbi) {
       new_count INTEGER NOT NULL DEFAULT 0,
       message TEXT NOT NULL DEFAULT '',
       user_id INTEGER NOT NULL DEFAULT 0,
-      created_at TEXT DEFAULT (datetime('now')),
+      created_at TEXT DEFAULT (datetime('now', '+8 hours')),
       updated_at TEXT,
       finished_at TEXT
     );
@@ -1518,7 +1544,7 @@ function ensureNovelSchema(dbi) {
       launch_task_id INTEGER NOT NULL DEFAULT 0,
       platform_id TEXT NOT NULL DEFAULT '',
       detail_json TEXT NOT NULL DEFAULT '',
-      created_at TEXT DEFAULT (datetime('now')),
+      created_at TEXT DEFAULT (datetime('now', '+8 hours')),
       updated_at TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_novel_auto_runs_status ON novel_auto_runs(status, id);
@@ -1553,6 +1579,30 @@ function ensureNovelSchema(dbi) {
       updated_at TEXT
     );
     CREATE UNIQUE INDEX IF NOT EXISTS idx_novel_auto_uploaders_device ON novel_auto_uploaders(device_id);
+  `)
+  // 旧表的 DEFAULT datetime('now') 写在表结构里，不经过 SQL 改写，插入时会落成 UTC。
+  // 新插入若仍是世界时（和 UTC 现在相差两小时以内），补成北京时间。已经是北京时间的不动。
+  dbi.exec(`
+    CREATE TRIGGER IF NOT EXISTS novel_auto_books_created_beijing
+    AFTER INSERT ON novel_auto_books
+    WHEN NEW.created_at GLOB '????-??-?? ??:??:??'
+     AND datetime(NEW.created_at) <= datetime('now', '+2 hours')
+     AND datetime(NEW.created_at) >= datetime('now', '-2 hours')
+    BEGIN
+      UPDATE novel_auto_books
+      SET created_at = datetime(NEW.created_at, '+8 hours')
+      WHERE id = NEW.id;
+    END;
+    CREATE TRIGGER IF NOT EXISTS novel_auto_runs_created_beijing
+    AFTER INSERT ON novel_auto_runs
+    WHEN NEW.created_at GLOB '????-??-?? ??:??:??'
+     AND datetime(NEW.created_at) <= datetime('now', '+2 hours')
+     AND datetime(NEW.created_at) >= datetime('now', '-2 hours')
+    BEGIN
+      UPDATE novel_auto_runs
+      SET created_at = datetime(NEW.created_at, '+8 hours')
+      WHERE id = NEW.id;
+    END;
   `)
 }
 
@@ -2016,6 +2066,7 @@ function initDb() {
     ['novel_auto_strategies', ['created_at', 'updated_at', 'next_check_at', 'last_check_at']],
     ['novel_auto_uploaders', ['created_at', 'updated_at']],
   ])
+  fixNovelAutoCreatedDefaults(dbInstance)
   installBeijingClock(dbInstance)
 
   return dbInstance

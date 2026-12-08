@@ -635,8 +635,8 @@ function createRun(strategy, source, filePath, userId, extras = {}) {
   }
   const info = d
     .prepare(
-      `INSERT INTO novel_auto_runs (strategy_id, source, xlsx_path, file_mark, filename, status, new_count, message, user_id, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
+      `INSERT INTO novel_auto_runs (strategy_id, source, xlsx_path, file_mark, filename, status, new_count, message, user_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`,
     )
     .run(
       strategy.id || 0,
@@ -655,8 +655,8 @@ function createRun(strategy, source, filePath, userId, extras = {}) {
   }
   const ins = d.prepare(
     `INSERT INTO novel_auto_books (
-       run_id, source, book_name, external_book_id, store, drama_name, material_count, step, status, message, materials_json, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))`,
+       run_id, source, book_name, external_book_id, store, drama_name, material_count, step, status, message, materials_json, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`,
   )
   for (const row of rows) {
     ins.run(
@@ -986,8 +986,8 @@ function inboxRun(d, strategyId, source, userId) {
   }
   const info = d
     .prepare(
-      `INSERT INTO novel_auto_runs (strategy_id, source, xlsx_path, file_mark, filename, status, new_count, message, user_id, updated_at)
-       VALUES (?, ?, '', '', '', 'held', 0, '待执行', ?, datetime('now'))`,
+      `INSERT INTO novel_auto_runs (strategy_id, source, xlsx_path, file_mark, filename, status, new_count, message, user_id, created_at, updated_at)
+       VALUES (?, ?, '', '', '', 'held', 0, '待执行', ?, datetime('now'), datetime('now'))`,
     )
     .run(strategyId || 0, source, Number(userId) || 0)
   return Number(info.lastInsertRowid)
@@ -996,6 +996,7 @@ function inboxRun(d, strategyId, source, userId) {
 function addPendingBooks(input, userId) {
   ensureDefaultStrategy()
   const source = sourceOf(input && input.source)
+  const repeat = Boolean(input && (input.repeat || input.ignoreHistory))
   const raw = Array.isArray(input && input.books) ? input.books : []
   if (!raw.length) return { error: '没有要加入的书' }
   const strategy = activeStrategy(source)
@@ -1006,8 +1007,8 @@ function addPendingBooks(input, userId) {
   const seen = new Set()
   const insert = d.prepare(
     `INSERT INTO novel_auto_books (
-       run_id, source, book_name, external_book_id, store, drama_name, material_count, is_new, step, status, message, materials_json, updated_at
-     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'import', 'pending', '等待执行', ?, datetime('now'))`,
+       run_id, source, book_name, external_book_id, store, drama_name, material_count, is_new, step, status, message, materials_json, created_at, updated_at
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'import', 'pending', '等待执行', ?, datetime('now'), datetime('now'))`,
   )
   const tx = d.transaction(() => {
     const runId = inboxRun(d, strategy && strategy.id, source, userId)
@@ -1036,7 +1037,7 @@ function addPendingBooks(input, userId) {
         continue
       }
       const reason = bookBlocked(source, book.externalBookId)
-      if (reason) {
+      if (reason && !(repeat && reason === '已经搭建过')) {
         skipped.push({ bookName: book.bookName, externalBookId: book.externalBookId, reason })
         continue
       }
@@ -1074,8 +1075,8 @@ function queuedRunFor(d, strategyId, source) {
   if (existing) return existing.id
   const info = d
     .prepare(
-      `INSERT INTO novel_auto_runs (strategy_id, source, xlsx_path, file_mark, filename, status, new_count, message, user_id, updated_at)
-       VALUES (?, ?, '', '', '', 'queued', 0, '排队执行', 0, datetime('now'))`,
+      `INSERT INTO novel_auto_runs (strategy_id, source, xlsx_path, file_mark, filename, status, new_count, message, user_id, created_at, updated_at)
+       VALUES (?, ?, '', '', '', 'queued', 0, '排队执行', 0, datetime('now'), datetime('now'))`,
     )
     .run(strategyId, source)
   return Number(info.lastInsertRowid)

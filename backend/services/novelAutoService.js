@@ -21,6 +21,8 @@ const VIDEO_WAIT_MS = 60 * 1000
 const UPLOADER_OFFLINE_MS = 45 * 1000
 const UPLOADER_LEASE_MS = 60 * 1000
 const UPLOADER_MAX_ATTEMPTS = 3
+const MIN_RUN_MATERIALS = 5
+const THIN_MATERIAL_MESSAGE = '素材不到 5 条，不执行'
 const URL_RE = /https?:\/\/[^\s"'<>\\]+/gi
 const SHEET_DIR = path.join(__dirname, '..', 'data', 'auto-sheets')
 const DEFAULT_DZ_DIR = 'E:\\点众小说\\拉书'
@@ -199,6 +201,7 @@ function mapBook(row) {
     workerName: row.worker_name || '',
     uploaderId: Number(row.uploader_id) || 0,
     uploaderName: row.uploader_name || '',
+    uploaderDeviceId: row.uploader_device_id || '',
     uploadAttempt: Number(row.upload_attempt) || 0,
     copyright: copyrightOf(row.source),
     dramaName: row.drama_name || '',
@@ -220,6 +223,22 @@ function materialsOf(raw) {
   } catch {
     return []
   }
+}
+
+function materialTotalOf(row) {
+  if (!row) return 0
+  const counted = Number(row.material_count != null ? row.material_count : row.materialCount) || 0
+  const listed = Array.isArray(row.materials) ? row.materials.length : materialsOf(row.materials_json).length
+  return Math.max(counted, listed)
+}
+
+function tooFewMaterials(row) {
+  return materialTotalOf(row) < MIN_RUN_MATERIALS
+}
+
+function reportedTooFew(total, message) {
+  if (/没有素材|素材不足|素材不够|素材不到/.test(String(message || ''))) return true
+  return Number(total) > 0 && Number(total) < MIN_RUN_MATERIALS
 }
 
 function getStrategyRow(id) {
@@ -577,7 +596,7 @@ function createRun(strategy, source, filePath, userId, extras = {}) {
   let skipped = 0
   for (const book of parsed) {
     const store = book.store || (key === 'fanqie' ? '番茄常读' : '点众')
-    if (!book.isNew) {
+    if (!book.isNew || tooFewMaterials(book)) {
       skipped += 1
       continue
     }
@@ -772,7 +791,7 @@ function previewBooks(books, source) {
     materials: book.materials || [],
     isNew: !!book.isNew,
     mark: book.mark || (book.isNew ? '新书' : '已在投'),
-    blocked: bookBlocked(key, book.externalBookId),
+    blocked: bookBlocked(key, book.externalBookId) || (tooFewMaterials(book) ? '素材不到 5 条' : ''),
   }))
 }
 
@@ -870,7 +889,7 @@ function listBooks(query) {
     `SELECT COUNT(*) AS n FROM novel_auto_books b JOIN novel_auto_runs r ON r.id = b.run_id WHERE ${where}${sourceSql}`,
   ).get(...args).n
   const list = d.prepare(
-    `SELECT b.*, r.status AS run_status, s.name AS strategy_name, u.name AS uploader_name,
+    `SELECT b.*, r.status AS run_status, s.name AS strategy_name, u.name AS uploader_name, u.device_id AS uploader_device_id,
             t.added AS launch_added, t.failed AS launch_failed
      FROM novel_auto_books b
      JOIN novel_auto_runs r ON r.id = b.run_id
@@ -979,6 +998,10 @@ function addPendingBooks(input, userId) {
         continue
       }
       seen.add(book.externalBookId)
+      if (tooFewMaterials(book)) {
+        skipped.push({ bookName: book.bookName, externalBookId: book.externalBookId, reason: '素材不到 5 条' })
+        continue
+      }
       const reason = bookBlocked(source, book.externalBookId)
       if (reason) {
         skipped.push({ bookName: book.bookName, externalBookId: book.externalBookId, reason })
@@ -1673,6 +1696,10 @@ async function doVideos(book, strategy) {
     patchBook(book.id, { status: 'pending', message: '线上还没有这部书的视频', detail: { nextAt: nowMs() + VIDEO_WAIT_MS } })
     return
   }
+  if (count < MIN_RUN_MATERIALS) {
+    patchBook(book.id, { status: 'stopped', message: `线上只有 ${count} 条视频，不到 5 条，不执行` })
+    return
+  }
   patchBook(book.id, { step: 'launch', status: 'pending', message: `线上 ${count} 条视频，等待搭建` })
 }
 
@@ -1796,8 +1823,39 @@ function bookDue(row) {
   return !detail.nextAt || nowMs() >= detail.nextAt
 }
 
+function stopThinBook(row) {
+  if (!row || Number(row.launch_task_id) > 0) return false
+  if (row.status === 'done' || row.status === 'stopped' || row.status === 'skipped') return false
+  if (!tooFewMaterials(row)) return false
+  rememberUploadCancel(row)
+  patchBook(row.id, {
+    status: 'stopped',
+    message: THIN_MATERIAL_MESSAGE,
+    uploaderId: 0,
+    workerName: '',
+    uploadLeaseMs: 0,
+  })
+  return true
+}
+
+function settleThinBooks() {
+  const rows = database()
+    .prepare(
+      `SELECT * FROM novel_auto_books
+       WHERE status NOT IN ('done', 'stopped', 'skipped') AND IFNULL(launch_task_id, 0) = 0`,
+    )
+    .all()
+  const runs = new Set()
+  for (const row of rows) {
+    if (!stopThinBook(row)) continue
+    runs.add(row.run_id)
+  }
+  for (const runId of runs) finishIfIdle(runId)
+}
+
 async function advanceBook(book, run, strategy) {
   if (bookStopped(book.id)) return
+  if (stopThinBook(book)) return
   touchRun(run.id, `${book.book_name} · ${STEP_LABEL[book.step] || book.step}`)
   if (book.step === 'import') {
     const localBookId = upsertBookOnly(book)
@@ -2109,6 +2167,7 @@ function releaseUnclaimed() {
 }
 
 function assignWaitingUploads(skip) {
+  settleThinBooks()
   releaseUnclaimed()
   const now = nowMs()
   const d = database()
@@ -2281,6 +2340,7 @@ async function tick() {
   ticking = true
   try {
     ensureDefaultStrategy()
+    settleThinBooks()
     reclaimUploaderBooks()
     assignWaitingUploads()
     absorbPending()
@@ -2357,6 +2417,21 @@ function reportUpload(uploader, input) {
   const fail = Number(input && input.fail) || 0
   const total = Number(input && input.total) || okCount + fail
   const message = String((input && input.message) || '').trim()
+  if (reportedTooFew(total, message)) {
+    rememberUploadCancel(row)
+    patchBook(id, {
+      status: 'stopped',
+      uploadOk: okCount,
+      uploadFail: fail,
+      uploadTotal: total,
+      uploadLeaseMs: 0,
+      uploaderId: 0,
+      workerName: '',
+      message: THIN_MATERIAL_MESSAGE,
+    })
+    finishIfIdle(row.run_id)
+    return mapBook(database().prepare('SELECT * FROM novel_auto_books WHERE id = ?').get(id))
+  }
   if (status === 'running') {
     patchBook(id, {
       status: 'running',

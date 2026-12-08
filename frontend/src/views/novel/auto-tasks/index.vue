@@ -97,6 +97,10 @@
                 </div>
               </div>
               <span v-if="stepHint(row)" class="progress-note">{{ stepHint(row) }}</span>
+              <span v-if="deviceOf(row)" class="progress-device" :title="deviceTitle(row)">
+                <span class="device-name">{{ deviceOf(row).name }}</span>
+                <span v-if="deviceOf(row).code" class="device-code">{{ deviceOf(row).code }}</span>
+              </span>
             </div>
           </template>
         </el-table-column>
@@ -369,9 +373,23 @@ function stepSegments(row) {
     return { ...item, state, fill, motion }
   })
 }
+function deviceOf(row) {
+  if (row.step !== "upload" || !Number(row.uploaderId)) return null
+  const name = String(row.uploaderName || row.workerName || "").trim()
+  const code = String(row.uploaderDeviceId || "").trim()
+  if (!name && !code) return null
+  return { name: name || "未命名设备", code }
+}
+function deviceTitle(row) {
+  const device = deviceOf(row)
+  if (!device) return ""
+  return device.code ? `${device.name} ${device.code}` : device.name
+}
 function stepHint(row) {
-  if (row.phase === "stopped") return "已停止"
   const note = taskNote(row)
+  if (row.phase === "stopped") return note || "已停止"
+  const device = deviceOf(row)
+  if (device && note && /^已分给\s/.test(note)) return "等待领取"
   if (note) return note
   if (row.step === "refresh") return "等链接齐"
   if (row.step === "videos") return "等线上素材"
@@ -1081,6 +1099,26 @@ onUnmounted(() => {
 }
 .progress-note {
   color: var(--el-text-color-placeholder);
+}
+.progress-device {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.3;
+  color: var(--el-text-color-regular);
+}
+.device-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.device-code {
+  flex: none;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  color: var(--el-text-color-secondary);
 }
 .result-link {
   display: flex;

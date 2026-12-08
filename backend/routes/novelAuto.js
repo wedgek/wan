@@ -37,6 +37,19 @@ function agentOrUser(req, res, next) {
   return requireAuth(req, res, next)
 }
 
+function requireUploader(req, res, next) {
+  const deviceId = String(
+    req.headers['x-uploader-id'] || req.query.deviceId || (req.body && req.body.deviceId) || '',
+  ).trim()
+  const secret = String(
+    req.headers['x-uploader-secret'] || req.query.secret || (req.body && req.body.secret) || '',
+  ).trim()
+  const row = deviceId ? auto.uploaderByDevice(deviceId) : null
+  if (!row || !secret || secret !== row.secret) return res.json(fail(401, '上传器编号或密钥不对'))
+  req.uploader = row
+  next()
+}
+
 router.get('/options', requireAuth, (req, res) => {
   try {
     res.json(ok(auto.options()))
@@ -193,6 +206,39 @@ router.post('/books/stop', requireAuth, (req, res) => {
   }
 })
 
+router.post('/books/stop-batch', requireAuth, (req, res) => {
+  try {
+    const result = auto.stopBooks((req.body && req.body.ids) || [])
+    if (result.error) return res.json(fail(400, result.error))
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[novel-auto] books stop batch', e.message)
+    res.json(fail(500, '停止失败'))
+  }
+})
+
+router.post('/books/delete-batch', requireAuth, (req, res) => {
+  try {
+    const result = auto.deleteBooks((req.body && req.body.ids) || [])
+    if (result.error) return res.json(fail(400, result.error))
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[novel-auto] books delete batch', e.message)
+    res.json(fail(500, '删除失败'))
+  }
+})
+
+router.post('/books/retry-batch', requireAuth, (req, res) => {
+  try {
+    const result = auto.retryBooks((req.body && req.body.ids) || [])
+    if (result.error) return res.json(fail(400, result.error))
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[novel-auto] books retry batch', e.message)
+    res.json(fail(500, '重试失败'))
+  }
+})
+
 router.post('/books/:id/stop', requireAuth, (req, res) => {
   try {
     const result = auto.stopBook(req.params.id)
@@ -303,27 +349,99 @@ router.post('/books/:id/retry', requireAuth, (req, res) => {
   }
 })
 
-router.get('/agent/uploads', agentOrUser, (req, res) => {
+router.get('/uploaders', requireAuth, (req, res) => {
   try {
-    res.json(ok({ jobs: auto.pendingUploads() }))
+    res.json(ok(auto.listUploaders()))
+  } catch (e) {
+    console.error('[novel-auto] uploaders', e.message)
+    res.json(fail(500, '读取上传器失败'))
+  }
+})
+
+router.post('/uploaders', requireAuth, (req, res) => {
+  try {
+    const saved = auto.saveUploader(req.body || {})
+    if (saved.error) return res.json(fail(400, saved.error))
+    res.json(ok(saved))
+  } catch (e) {
+    console.error('[novel-auto] uploader create', e.message)
+    res.json(fail(500, '添加上传器失败'))
+  }
+})
+
+router.post('/uploaders/:id', requireAuth, (req, res) => {
+  try {
+    const saved = auto.saveUploader(req.body || {}, req.params.id)
+    if (saved.error) return res.json(fail(400, saved.error))
+    res.json(ok(saved))
+  } catch (e) {
+    console.error('[novel-auto] uploader update', e.message)
+    res.json(fail(500, '保存上传器失败'))
+  }
+})
+
+router.post('/uploaders/:id/reset-secret', requireAuth, (req, res) => {
+  try {
+    const saved = auto.resetUploaderSecret(req.params.id)
+    if (saved.error) return res.json(fail(400, saved.error))
+    res.json(ok(saved))
+  } catch (e) {
+    console.error('[novel-auto] uploader secret', e.message)
+    res.json(fail(500, '重置密钥失败'))
+  }
+})
+
+router.post('/uploaders/:id/delete', requireAuth, (req, res) => {
+  try {
+    const result = auto.removeUploader(req.params.id)
+    if (result.error) return res.json(fail(400, result.error))
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[novel-auto] uploader delete', e.message)
+    res.json(fail(500, '删除上传器失败'))
+  }
+})
+
+router.post('/agent/heartbeat', requireUploader, (req, res) => {
+  try {
+    res.json(ok(auto.heartbeatUploader(req.uploader, req.body || {})))
+  } catch (e) {
+    console.error('[novel-auto] heartbeat', e.message)
+    res.json(fail(500, '心跳失败'))
+  }
+})
+
+router.post('/agent/offline', requireUploader, (req, res) => {
+  try {
+    res.json(ok(auto.pauseUploader(req.uploader)))
+  } catch (e) {
+    console.error('[novel-auto] offline', e.message)
+    res.json(fail(500, '下线失败'))
+  }
+})
+
+router.get('/agent/uploads', requireUploader, (req, res) => {
+  try {
+    const feed = auto.pendingUploads(req.uploader)
+    res.json(ok({ jobs: feed.jobs || [], stopped: feed.stopped || [] }))
   } catch (e) {
     console.error('[novel-auto] uploads', e.message)
     res.json(fail(500, '读取上传任务失败'))
   }
 })
 
-router.post('/agent/uploads/claim', agentOrUser, (req, res) => {
+router.post('/agent/uploads/claim', requireUploader, (req, res) => {
   try {
-    res.json(ok(auto.claimUploads((req.body && req.body.ids) || [], req.body && req.body.workerName)))
+    res.json(ok(auto.claimUploads(req.uploader, (req.body && req.body.ids) || [])))
   } catch (e) {
     console.error('[novel-auto] claim', e.message)
     res.json(fail(500, '领取上传任务失败'))
   }
 })
 
-router.post('/agent/uploads/report', agentOrUser, (req, res) => {
+router.post('/agent/uploads/report', requireUploader, (req, res) => {
   try {
-    const result = auto.reportUpload(req.body || {})
+    const result = auto.reportUpload(req.uploader, req.body || {})
     if (result.error) return res.json(fail(400, result.error))
     res.json(ok(result))
   } catch (e) {

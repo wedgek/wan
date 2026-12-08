@@ -2117,6 +2117,205 @@ router.post('/promo-links/dianzhong/create', requirePerm(PERM.promo, '推广链�
   }
 })
 
+const DZ_BATCH_PER_MINUTE = 30
+const DZ_BATCH_WINDOW_MS = 60 * 1000
+const DZ_BATCH_CREATE_TRIES = 3
+const DZ_BATCH_LIST_ROUNDS = 3
+const DZ_BATCH_LIST_PAGES = 5
+
+const dzBatchJobs = new Map()
+let dzBatchSeq = 0
+let dzBatchChain = Promise.resolve()
+let dzBatchBlockedUntil = 0
+const dzBatchStamps = []
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+function clipWarn(list) {
+  const text = list.filter(Boolean).join('；')
+  return text.length > 800 ? `${text.slice(0, 800)}…` : text
+}
+
+function dianzhongRateLimited(message) {
+  return /频繁|频率|限流|限频|太快|稍后|稍候|too many|rate|次数超|超出限制|调用上限|请求过多/i.test(
+    String(message || ''),
+  )
+}
+
+function paceDianzhongBatch() {
+  const run = dzBatchChain.then(async () => {
+    let guard = 0
+    while (guard < 120) {
+      guard += 1
+      const now = Date.now()
+      if (dzBatchBlockedUntil > now) {
+        await sleepMs(Math.min(dzBatchBlockedUntil - now, DZ_BATCH_WINDOW_MS + 5000))
+        continue
+      }
+      while (dzBatchStamps.length && now - dzBatchStamps[0] >= DZ_BATCH_WINDOW_MS) dzBatchStamps.shift()
+      if (dzBatchStamps.length < DZ_BATCH_PER_MINUTE) {
+        dzBatchStamps.push(Date.now())
+        return
+      }
+      const wait = DZ_BATCH_WINDOW_MS - (now - dzBatchStamps[0]) + 200
+      await sleepMs(Math.min(Math.max(wait, 200), DZ_BATCH_WINDOW_MS + 5000))
+    }
+    dzBatchStamps.push(Date.now())
+  })
+  dzBatchChain = run.then(
+    () => {},
+    () => {},
+  )
+  return run
+}
+
+function coolDianzhongBatch() {
+  dzBatchBlockedUntil = Math.max(dzBatchBlockedUntil, Date.now() + DZ_BATCH_WINDOW_MS)
+}
+
+function dianzhongLinkListed(d, localBookId, batchId, referralId) {
+  const batch = String(batchId || '')
+  const ref = String(referralId || '')
+  const rows = d
+    .prepare(
+      `SELECT path, url FROM novel_promo_links
+       WHERE book_id = ? AND IFNULL(source, 'dianzhong') = 'dianzhong' AND status != 'inactive'
+         AND ((? != '' AND goods_batch_id = ?) OR (? != '' AND referral_id = ?))`,
+    )
+    .all(localBookId, batch, batch, ref, ref)
+  return rows.some((row) => {
+    const path = String(row.path || '').trim()
+    const url = String(row.url || '').trim()
+    const real = (text) => Boolean(text) && !/^(dianzhong|changdu):/i.test(text)
+    return real(path) || real(url)
+  })
+}
+
+function forgetDianzhongBatchJob(id) {
+  const timer = setTimeout(() => {
+    const current = dzBatchJobs.get(id)
+    if (current && current.status !== 'running') dzBatchJobs.delete(id)
+  }, 30 * 60 * 1000)
+  if (timer.unref) timer.unref()
+}
+
+async function pullDianzhongBatchList(d, channelId, books) {
+  const warnings = []
+  const leftover = []
+  let pending = books.filter((book) => book.pending.length)
+  let syncedBooks = 0
+  for (let round = 0; round < DZ_BATCH_LIST_ROUNDS && pending.length; round += 1) {
+    if (round > 0) await sleepMs(round === 1 ? 5000 : 10000)
+    const next = []
+    const last = round === DZ_BATCH_LIST_ROUNDS - 1
+    for (const book of pending) {
+      await paceDianzhongBatch()
+      const only = book.pending.every((item) => item.referralId) ? new Set(book.pending.map((item) => item.referralId)) : null
+      let synced
+      try {
+        synced = await syncReferralsFromRemote(
+          d,
+          { bookId: book.extBookId, channelId, size: 100 },
+          book.localBookId,
+          { maxPages: DZ_BATCH_LIST_PAGES, onlyReferralIds: only },
+        )
+      } catch (e) {
+        synced = { error: e.message || '回写失败' }
+      }
+      if (synced && synced.error && dianzhongRateLimited(synced.error) && !last) {
+        coolDianzhongBatch()
+        next.push(book)
+        continue
+      }
+      if (synced && synced.error) {
+        warnings.push(`${book.extBookId} 回写：${synced.error}`)
+        continue
+      }
+      book.pending = book.pending.filter((item) => !dianzhongLinkListed(d, book.localBookId, item.batchId, item.referralId))
+      if (!book.pending.length) syncedBooks += 1
+      else if (!last) next.push(book)
+      else leftover.push(book)
+    }
+    pending = next
+  }
+  for (const book of leftover) {
+    for (const item of book.pending) {
+      warnings.push(`${book.extBookId} / ${item.name}：已创建，推广列表里还没有页面路径`)
+    }
+  }
+  const missing = leftover.reduce((sum, book) => sum + book.pending.length, 0)
+  return { warnings, missing, syncedBooks }
+}
+
+async function runDianzhongManualBatch(job, input) {
+  const d = database()
+  const warnings = []
+  try {
+    for (const task of input.tasks) {
+      const name = dianzhong.publicConfigPromoName(task.tpl.name)
+      let created = null
+      for (let attempt = 1; attempt <= DZ_BATCH_CREATE_TRIES; attempt += 1) {
+        await paceDianzhongBatch()
+        created = await dianzhong.createReferral({
+          bookId: task.extBookId,
+          name,
+          mediaSource: 'dy',
+          chapterIdx: 1,
+          channelId: input.channelId,
+          batchId: task.tpl.batch_id,
+        })
+        if (!created.error) break
+        if (!dianzhongRateLimited(created.error) || attempt === DZ_BATCH_CREATE_TRIES) break
+        coolDianzhongBatch()
+      }
+      job.done += 1
+      if (!created || created.error) {
+        warnings.push(`${task.extBookId} / ${task.tpl.name}：${(created && created.error) || '创建失败'}`)
+        continue
+      }
+      job.createdCount += 1
+      const referralId = createdReferralId(created.data, 'dianzhong')
+      task.book.pending.push({ batchId: task.tpl.batch_id, name: task.tpl.name, referralId })
+      upsertDianzhongReferral(
+        d,
+        asReferralItem(created.data, {
+          bookId: task.extBookId,
+          name,
+          mediaSource: 'dy',
+          chapterIdx: 1,
+          goods: 0,
+          referral_goods_batch_id: task.tpl.batch_id,
+          createTime: nowShanghai(),
+        }),
+        task.localBookId,
+        input.channelId,
+      )
+    }
+    job.phase = 'sync'
+    const pulled = await pullDianzhongBatchList(d, input.channelId, input.books)
+    warnings.push(...pulled.warnings)
+    job.syncedBooks = pulled.syncedBooks
+    job.missing = pulled.missing
+    job.warning = clipWarn(warnings)
+    if (!job.createdCount) {
+      job.status = 'failed'
+      job.message = job.warning || '创建失败'
+      return
+    }
+    job.status = 'done'
+  } catch (e) {
+    console.error('[novel] promo dianzhong batch-create', e.message)
+    job.status = 'failed'
+    job.message = e.message || '批量创建推广链接失败'
+    job.warning = clipWarn(warnings.concat(job.message))
+  } finally {
+    if (job.status === 'running') job.status = job.createdCount ? 'done' : 'failed'
+    forgetDianzhongBatchJob(job.id)
+  }
+}
+
 router.post('/promo-links/dianzhong/batch-create', requirePerm(PERM.promo, '推广链接'), async (req, res) => {
   try {
     const body = req.body || {}
@@ -2135,68 +2334,70 @@ router.post('/promo-links/dianzhong/batch-create', requirePerm(PERM.promo, '推�
       )
       .all(channelId)
     if (!templates.length) return res.json(fail(400, '该账号没有投入使用的充值模板，请先到充值模板页从点众拉取并打开开关'))
-    const createdItems = []
-    const warnings = []
-    const syncedBooks = new Set()
-    for (const extBookId of bookIds) {
-      const localBookId = findOrCreateBookByExternal(d, extBookId, '', '')
-      let createdForBook = 0
-      const createdIds = new Set()
+    const books = bookIds.map((extBookId) => ({
+      extBookId,
+      localBookId: findOrCreateBookByExternal(d, extBookId, '', ''),
+      pending: [],
+    }))
+    const tasks = []
+    for (const book of books) {
       for (const tpl of templates) {
-        const name = dianzhong.publicConfigPromoName(tpl.name)
-        const created = await dianzhong.createReferral({
-          bookId: extBookId,
-          name,
-          mediaSource: 'dy',
-          chapterIdx: 1,
-          channelId,
-          batchId: tpl.batch_id,
-        })
-        if (created.error) {
-          warnings.push(`${extBookId} / ${tpl.name}：${created.error}`)
-          continue
-        }
-        createdItems.push(created.data)
-        createdForBook += 1
-        const referralId = createdReferralId(created.data, 'dianzhong')
-        if (referralId) createdIds.add(referralId)
-        upsertDianzhongReferral(
-          d,
-          asReferralItem(created.data, {
-            bookId: extBookId,
-            name,
-            mediaSource: 'dy',
-            chapterIdx: 1,
-            goods: 0,
-            referral_goods_batch_id: tpl.batch_id,
-            createTime: nowShanghai(),
-          }),
-          localBookId,
-          channelId,
-        )
+        tasks.push({ extBookId: book.extBookId, localBookId: book.localBookId, tpl, book })
       }
-      if (!createdForBook) continue
-      const synced = await syncBookReferralsWithRetry(d, extBookId, channelId, localBookId, {
-        onlyReferralIds: createdIds,
-      })
-      if (synced && synced.error) warnings.push(`${extBookId} 回写：${synced.error}`)
-      else syncedBooks.add(extBookId)
     }
-    if (!createdItems.length) return res.json(fail(400, warnings.join('；') || '创建失败'))
+    const job = {
+      id: `dz${Date.now().toString(36)}${(dzBatchSeq += 1)}`,
+      userId: req.userId,
+      status: 'running',
+      phase: 'create',
+      createdCount: 0,
+      done: 0,
+      planned: tasks.length,
+      bookCount: bookIds.length,
+      templateCount: templates.length,
+      syncedBooks: 0,
+      missing: 0,
+      warning: '',
+      message: '',
+    }
+    dzBatchJobs.set(job.id, job)
+    runDianzhongManualBatch(job, { channelId, tasks, books }).catch((e) => {
+      console.error('[novel] promo dianzhong batch-create', e.message)
+      job.status = 'failed'
+      job.message = e.message || '批量创建推广链接失败'
+    })
     res.json(
       ok({
-        createdCount: createdItems.length,
-        planned: bookIds.length * templates.length,
-        bookCount: bookIds.length,
-        templateCount: templates.length,
-        syncedBooks: syncedBooks.size,
-        warning: warnings.length ? warnings.join('；') : '',
+        jobId: job.id,
+        planned: job.planned,
+        bookCount: job.bookCount,
+        templateCount: job.templateCount,
       }),
     )
   } catch (e) {
     console.error('[novel] promo dianzhong batch-create', e.message)
     res.json(fail(500, '批量创建推广链接失败'))
   }
+})
+
+router.get('/promo-links/dianzhong/batch-jobs/:id', requirePerm(PERM.promo, '推广链接'), (req, res) => {
+  const job = dzBatchJobs.get(String(req.params.id || ''))
+  if (!job || String(job.userId) !== String(req.userId)) return res.json(fail(404, '这批打链接任务不存在'))
+  res.json(
+    ok({
+      status: job.status,
+      phase: job.phase,
+      createdCount: job.createdCount,
+      done: job.done,
+      planned: job.planned,
+      bookCount: job.bookCount,
+      templateCount: job.templateCount,
+      syncedBooks: job.syncedBooks,
+      missing: job.missing,
+      warning: job.warning || '',
+      message: job.message || '',
+    }),
+  )
 })
 
 router.post('/promo-links/dianzhong/refresh', requirePerm(PERM.promo, '推广链接'), async (req, res) => {

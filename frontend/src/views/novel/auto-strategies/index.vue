@@ -5,43 +5,25 @@
         <el-button type="primary" :icon="$icons.Plus" @click="openStrategy(null)">新建策略</el-button>
         <el-button :icon="$icons.Refresh" :loading="loading" @click="loadOptions">刷新</el-button>
       </div>
-      <div class="page-table-header-actions">
-        <span class="today-badge">打开后自动监测。关掉会停掉正在搭建的计划，排队中的书暂停，再打开从排队继续。</span>
-      </div>
     </div>
     <div class="page-table-box table-wrap">
       <el-table :data="strategies" v-loading="loading" border height="100%" :header-cell-style="{ 'text-align': 'center' }">
-        <el-table-column prop="name" label="策略" min-width="140" show-overflow-tooltip />
-        <el-table-column label="版权" width="90" align="center">
-          <template #default="{ row }">
-            <el-tag v-if="row.copyright" size="small">{{ row.copyright }}</el-tag>
-            <span v-else>未分版权</span>
-          </template>
-        </el-table-column>
-        <el-table-column label="监测" width="90" align="center">
+        <el-table-column label="开启/关闭" width="110" align="center">
           <template #default="{ row }">
             <el-switch :model-value="row.enabled" @change="(on) => toggle(row, on)" />
           </template>
         </el-table-column>
-        <el-table-column label="打链接" width="110" align="center">
-          <template #default="{ row }">{{ row.linkPerMinute }} 条/分钟</template>
+        <el-table-column prop="name" label="策略名称" min-width="140" align="center" show-overflow-tooltip />
+        <el-table-column label="版权" width="90" align="center">
+          <template #default="{ row }">{{ row.copyright || "未分" }}</template>
         </el-table-column>
-        <el-table-column label="同时执行" width="100" align="center">
-          <template #default="{ row }">{{ row.bookConcurrency || 1 }} 本</template>
+        <el-table-column label="优先设备" min-width="120" align="center" show-overflow-tooltip>
+          <template #default="{ row }">{{ uploaderLabel(row.preferUploaderId) }}</template>
         </el-table-column>
-        <el-table-column label="上传" width="110" align="center">
-          <template #default="{ row }">{{ row.convertMd5 ? "转 MD5" : "原文件" }}</template>
-        </el-table-column>
-        <el-table-column label="商品库" min-width="160" show-overflow-tooltip>
-          <template #default="{ row }">{{ libraryText(row) }}</template>
-        </el-table-column>
-        <el-table-column label="搭建" min-width="160" show-overflow-tooltip>
+        <el-table-column label="搭建" min-width="180" align="center" show-overflow-tooltip>
           <template #default="{ row }">{{ launchName(row.source === "fanqie" ? row.fanqieLaunchStrategyId : row.dianzhongLaunchStrategyId) }}</template>
         </el-table-column>
-        <el-table-column label="最近一次" min-width="180" show-overflow-tooltip>
-          <template #default="{ row }">{{ row.lastMessage || "还没有导入记录" }}</template>
-        </el-table-column>
-        <el-table-column label="操作" width="120" align="center" fixed="right">
+        <el-table-column label="操作" width="120" align="center">
           <template #default="{ row }">
             <el-button type="primary" link @click="openStrategy(row)">编辑</el-button>
             <el-button type="danger" link @click="removeStrategy(row)">删除</el-button>
@@ -50,7 +32,7 @@
         <template #empty>
           <div class="empty-box">
             <p>还没有策略</p>
-            <el-button type="primary" @click="openStrategy(null)">新建一条</el-button>
+            <el-button type="primary" @click="openStrategy(null)">新建策略</el-button>
           </div>
         </template>
       </el-table>
@@ -58,7 +40,8 @@
 
     <el-dialog v-model="visible" :title="form.id ? '编辑策略' : '新建策略'" width="640px" destroy-on-close>
       <el-form label-width="132px">
-        <el-form-item label="名称">
+        <div class="section-label">基本</div>
+        <el-form-item label="策略名称">
           <el-input v-model="form.name" maxlength="40" placeholder="例如：点众晚间" />
         </el-form-item>
         <el-form-item label="版权">
@@ -71,6 +54,7 @@
           <el-switch v-model="form.enabled" />
           <span class="field-hint">打开后自动接这个版权的新书</span>
         </el-form-item>
+        <div class="section-label">怎么跑</div>
         <el-form-item :label="form.source === 'fanqie' ? '番茄应用' : '点众账号'">
           <el-select v-model="activeChannelId" clearable placeholder="不选则用第一个" style="width: 100%">
             <el-option v-for="item in activeChannels" :key="item.id" :label="item.label || item.id" :value="item.id" />
@@ -82,16 +66,25 @@
           </el-select>
         </el-form-item>
         <el-form-item label="打链接限速">
-          <el-input-number v-model="form.linkPerMinute" :min="1" :max="120" />
-          <span class="field-hint">条/分钟</span>
+          <el-input-number v-model="form.linkPerMinute" :min="1" :max="linkMax" />
+          <span class="field-hint">条/分钟，最多 {{ linkMax }}。多本书排成一队，按这个速度一条条打</span>
         </el-form-item>
-        <el-form-item label="同时执行">
-          <el-input-number v-model="form.bookConcurrency" :min="1" :max="5" />
-          <span class="field-hint">本。书再多也按这个数排队，不会一次全打出去</span>
+        <el-form-item label="优先设备">
+          <el-select
+            :model-value="form.preferUploaderId || undefined"
+            clearable
+            placeholder="不指定"
+            style="width: 100%"
+            @update:model-value="(value) => (form.preferUploaderId = Number(value) || 0)"
+          >
+            <el-option v-for="item in uploaderChoices" :key="item.id" :label="uploaderOption(item)" :value="item.id" />
+          </el-select>
+          <div class="field-hint below">不选就交给有空位的设备</div>
         </el-form-item>
-        <el-form-item label="上传转 MD5">
+        <div class="section-label">上传和商品</div>
+        <el-form-item label="转 MD5">
           <el-switch v-model="form.convertMd5" />
-          <span class="field-hint">关闭时按原文件上传</span>
+          <span class="field-hint">关掉则按原文件上传</span>
         </el-form-item>
         <el-form-item label="商品库">
           <el-radio-group v-model="form.productLibraryMode">
@@ -114,11 +107,12 @@
 </template>
 
 <script setup name="novelAutoStrategies">
-import { computed, onMounted, reactive, ref } from "vue"
+import { computed, onMounted, reactive, ref, watch } from "vue"
 import { ElMessage, ElMessageBox } from "element-plus"
 import request from "@/request"
 
 const strategies = ref([])
+const uploaders = ref([])
 const launchStrategies = ref([])
 const dianzhongChannels = ref([])
 const fanqieChannels = ref([])
@@ -146,6 +140,7 @@ function emptyForm() {
     bookConcurrency: 1,
     productLibraryMode: "random",
     productPlatformId: "",
+    preferUploaderId: 0,
   }
 }
 
@@ -154,6 +149,19 @@ function strategyOption(item) {
 }
 
 const activeChannels = computed(() => (form.source === "fanqie" ? fanqieChannels.value : dianzhongChannels.value))
+const linkMax = computed(() => (form.source === "fanqie" ? 10000 : 120))
+watch(
+  () => form.source,
+  (source, prev) => {
+    const prevDefault = prev === "fanqie" ? 3000 : 30
+    const nextDefault = source === "fanqie" ? 3000 : 30
+    if (Number(form.linkPerMinute) === prevDefault) form.linkPerMinute = nextDefault
+    if (Number(form.linkPerMinute) > linkMax.value) form.linkPerMinute = linkMax.value
+  },
+)
+const uploaderChoices = computed(() =>
+  uploaders.value.filter((item) => !item.source || item.source === form.source),
+)
 const activeChannelId = computed({
   get: () => (form.source === "fanqie" ? form.fanqieChannelId : form.dianzhongChannelId),
   set: (value) => {
@@ -178,6 +186,15 @@ function launchName(id) {
   return hit ? strategyOption(hit) : "未选择"
 }
 
+function uploaderLabel(id) {
+  const hit = uploaders.value.find((item) => item.id === Number(id))
+  return hit ? hit.name : "不指定"
+}
+function uploaderOption(item) {
+  const state = !item.enabled ? "关闭" : item.online ? "在线" : "离线"
+  return `${item.name} · ${state}`
+}
+
 function libraryText(row) {
   if (row.productLibraryMode !== "fixed") return "随机自动搭建库"
   const hit = libraries.value.find((item) => item.id === row.productPlatformId)
@@ -193,6 +210,7 @@ async function loadOptions() {
       return
     }
     strategies.value = res.data.strategies || []
+    uploaders.value = res.data.uploaders || []
     launchStrategies.value = res.data.launchStrategies || []
     dianzhongChannels.value = res.data.dianzhongChannels || []
     fanqieChannels.value = res.data.fanqieChannels || []
@@ -212,6 +230,9 @@ async function save() {
   if (!String(form.name || "").trim()) {
     ElMessage.error("请填写策略名称")
     return
+  }
+  if (form.preferUploaderId && !uploaderChoices.value.some((item) => item.id === form.preferUploaderId)) {
+    form.preferUploaderId = 0
   }
   saving.value = true
   try {
@@ -257,9 +278,18 @@ onMounted(loadOptions)
 </script>
 
 <style scoped>
+.section-label {
+  margin: 4px 0 12px;
+  color: var(--el-text-color-secondary);
+  font-size: 13px;
+}
 .field-hint {
   margin-left: 8px;
   color: var(--el-text-color-secondary);
+}
+.field-hint.below {
+  display: block;
+  margin: 6px 0 0;
 }
 .empty-box {
   padding: 28px 0;

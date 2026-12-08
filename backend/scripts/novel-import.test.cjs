@@ -9,6 +9,7 @@ const {
   extractRows,
   parseCsv,
   parseXlsxBuffer,
+  parseXlsxGrid,
   parseNumber,
   mapBookRow,
   mapLibraryRow,
@@ -348,6 +349,9 @@ const fromXlsx = parseXlsxBuffer(xlsxBuf)
 assert.strictEqual(fromXlsx.length, 1)
 assert.strictEqual(mapPromoRow(fromXlsx[0]).name, 'xlsx投放')
 assert.strictEqual(mapPromoRow(fromXlsx[0]).url, 'https://example.com/xlsx-a')
+const grid = parseXlsxGrid(xlsxBuf)
+assert.deepStrictEqual(grid.headers, ['链接名称', '推广链接', '书籍名称', '书籍ID'])
+assert.deepStrictEqual(grid.rows, [['xlsx投放', 'https://example.com/xlsx-a', '好书A', '1001']])
 
 const packed = mapPackRow({
   书名: '新书C',

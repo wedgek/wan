@@ -81,15 +81,16 @@ function looksLikeHeaderText(s) {
   return /推广链接|链接名称|落地页|端口名称|书籍ID|书籍id|书籍名称|书号|书名|素材|视频|封面/.test(String(s || ''))
 }
 
+function headerRowIndex(matrix) {
+  for (let i = 0; i < Math.min((matrix || []).length, 15); i += 1) {
+    if (looksLikeHeaderText((matrix[i] || []).join('|'))) return i
+  }
+  return 0
+}
+
 function tableMatrixToRows(matrix) {
   if (!matrix || !matrix.length) return []
-  let headerIdx = 0
-  for (let i = 0; i < Math.min(matrix.length, 15); i += 1) {
-    if (looksLikeHeaderText((matrix[i] || []).join('|'))) {
-      headerIdx = i
-      break
-    }
-  }
+  const headerIdx = headerRowIndex(matrix)
   const headers = (matrix[headerIdx] || []).map((h) => String(h == null ? '' : h).trim())
   if (!headers.some(Boolean)) return []
   const rows = []
@@ -221,7 +222,7 @@ function isXlsxBuffer(buf) {
   return Buffer.isBuffer(buf) && buf.length > 4 && buf[0] === 0x50 && buf[1] === 0x4b
 }
 
-function parseXlsxBuffer(buf) {
+function readFirstSheetMatrix(buf) {
   const files = readZipEntries(buf)
   const strings = parseSharedStrings(files.get('xl/sharedStrings.xml') || '')
   let sheetXml = files.get('xl/worksheets/sheet1.xml')
@@ -230,7 +231,31 @@ function parseXlsxBuffer(buf) {
     sheetXml = name ? files.get(name) : ''
   }
   if (!sheetXml) return []
-  return tableMatrixToRows(parseSheetMatrix(sheetXml, strings))
+  return parseSheetMatrix(sheetXml, strings)
+}
+
+function parseXlsxBuffer(buf) {
+  return tableMatrixToRows(readFirstSheetMatrix(buf))
+}
+
+function parseXlsxGrid(buf) {
+  const matrix = readFirstSheetMatrix(buf)
+  if (!matrix.length) return { headers: [], rows: [] }
+  const headerIdx = headerRowIndex(matrix)
+  const raw = (matrix[headerIdx] || []).map((h) => String(h == null ? '' : h).trim())
+  const keep = []
+  raw.forEach((header, index) => {
+    if (header) keep.push(index)
+  })
+  if (!keep.length) return { headers: [], rows: [] }
+  const headers = keep.map((index) => raw[index])
+  const rows = []
+  for (let i = headerIdx + 1; i < matrix.length; i += 1) {
+    const cells = matrix[i] || []
+    if (!cells.some((c) => String(c == null ? '' : c).trim())) continue
+    rows.push(keep.map((index) => (cells[index] == null ? '' : String(cells[index]))))
+  }
+  return { headers, rows }
 }
 
 function extractRows(input) {
@@ -987,6 +1012,7 @@ module.exports = {
   extractRows,
   parseCsv,
   parseXlsxBuffer,
+  parseXlsxGrid,
   tableMatrixToRows,
   parseNumber,
   splitUrlList,

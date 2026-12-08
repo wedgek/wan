@@ -24,6 +24,7 @@
     </el-form>
     <p class="hint">{{ hintText }}</p>
     <p class="preview">{{ previewText }}</p>
+    <p v-if="queueText" class="preview">{{ queueText }}</p>
     <template #footer>
       <el-button @click="$emit('update:modelValue', false)">取消</el-button>
       <el-button type="primary" :loading="saving" :disabled="!canSubmit" @click="submit">创建</el-button>
@@ -43,8 +44,10 @@ const emit = defineEmits(["update:modelValue", "created"])
 
 const formRef = ref(null)
 const saving = ref(false)
+const queueText = ref("")
 const channels = ref([])
 const templates = ref([])
+let queueTicket = 0
 const form = reactive({
   channelId: "",
   bookIds: "",
@@ -66,7 +69,7 @@ const selectedAppName = computed(() => {
 const hintText = computed(() =>
   isChangdu.value
     ? `起始章节默认第 1 章，回传走公共配置。链接名称：番茄-${selectedAppName.value}-公共配置-档位名。`
-    : "起始章节默认第 1 集，回传走公共配置。链接名称：点众-倾心书馆-公共配置-档位名。",
+    : "起始章节默认第 1 集，回传走公共配置。链接名称：点众-倾心书馆-公共配置-档位名。超过每分钟 30 条会排队，打完再同步推广链接列表。",
 )
 const missingTplText = computed(() =>
   isChangdu.value
@@ -139,36 +142,114 @@ async function loadTemplates() {
 watch(
   () => props.modelValue,
   (open) => {
-    if (!open) return
+    if (!open) {
+      queueTicket += 1
+      queueText.value = ""
+      return
+    }
     form.channelId = channels.value[0]?.id || ""
     form.bookIds = ""
+    queueText.value = ""
     loadChannels()
   },
 )
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function waitDianzhongJob(jobId, planned, mine) {
+  const count = Number(planned) || 30
+  const cap = Math.min(2 * 60 * 60 * 1000, Math.ceil(count / 30) * 60000 + count * 1500 + 3 * 60000)
+  const started = Date.now()
+  let misses = 0
+  while (Date.now() - started < cap) {
+    if (mine !== queueTicket) return
+    let res
+    try {
+      res = await request({
+        url: `/admin-api/novel/promo-links/dianzhong/batch-jobs/${jobId}`,
+        timeout: 15000,
+      })
+    } catch {
+      misses += 1
+      if (misses >= 5) {
+        ElMessage.error("排队状态中断，请稍后刷新列表")
+        return
+      }
+      await sleep(2000)
+      continue
+    }
+    if (mine !== queueTicket) return
+    misses = 0
+    if (res.code !== 0) {
+      ElMessage.error(res.msg || "创建失败")
+      return
+    }
+    const job = res.data || {}
+    if (job.status === "running") {
+      queueText.value =
+        job.phase === "sync"
+          ? "链接已打完，正在同步推广链接列表"
+          : `已打 ${job.createdCount || 0}/${job.planned || planned || 0}，超出每分钟 30 条的在排队`
+      await sleep(2000)
+      continue
+    }
+    queueText.value = ""
+    if (job.status === "failed") {
+      if (job.createdCount) {
+        ElMessage.warning(job.warning || job.message || `已创建 ${job.createdCount} 条，其余失败`)
+        emit("update:modelValue", false)
+        emit("created", job)
+        return
+      }
+      ElMessage.error(job.message || job.warning || "创建失败")
+      return
+    }
+    const n = job.createdCount || 0
+    ElMessage.success(n ? `已创建 ${n} 条` : "已提交创建")
+    if (job.warning) ElMessage.warning(job.warning)
+    emit("update:modelValue", false)
+    emit("created", job)
+    return
+  }
+  if (mine !== queueTicket) return
+  queueText.value = ""
+  ElMessage.warning("这批还在排队打，稍后刷新列表即可")
+  emit("update:modelValue", false)
+  emit("created")
+}
 
 async function submit() {
   const ok = await formRef.value?.validate().catch(() => false)
   if (!ok || !canSubmit.value) return
   saving.value = true
+  const mine = queueTicket
   try {
     const res = await request({
       url: createUrl.value,
       method: "POST",
-      timeout: 180000,
+      timeout: isChangdu.value ? 180000 : 30000,
       data: {
         channelId: form.channelId,
         bookIds: form.bookIds,
       },
     })
-    if (res.code === 0) {
-      const n = res.data?.createdCount || 0
-      ElMessage.success(n ? `已创建 ${n} 条` : "已提交创建")
-      if (res.data?.warning) ElMessage.warning(res.data.warning)
-      emit("update:modelValue", false)
-      emit("created", res.data)
-    } else {
+    if (res.code !== 0) {
       ElMessage.error(res.msg || "创建失败")
+      return
     }
+    if (res.data?.jobId) {
+      await waitDianzhongJob(res.data.jobId, res.data.planned, mine)
+      return
+    }
+    const n = res.data?.createdCount || 0
+    ElMessage.success(n ? `已创建 ${n} 条` : "已提交创建")
+    if (res.data?.warning) ElMessage.warning(res.data.warning)
+    emit("update:modelValue", false)
+    emit("created", res.data)
+  } catch {
+    ElMessage.error("创建失败，请稍后重试")
   } finally {
     saving.value = false
   }

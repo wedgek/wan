@@ -39,6 +39,7 @@ export const routeComponents = {
   novelAutoTasks: () => import("@/views/novel/auto-tasks/index.vue"),
   novelAutoIntake: () => import("@/views/novel/auto-tasks/index.vue"),
   novelAutoStrategies: () => import("@/views/novel/auto-strategies/index.vue"),
+  novelAutoUploaders: () => import("@/views/novel/auto-uploaders/index.vue"),
 }
 
 
@@ -403,6 +404,17 @@ export const staticRoutes = [
     },
   },
   {
+    path: "/novel/auto-uploaders",
+    name: "menuNovelAutoUploaders",
+    component: () => import("@/views/novel/auto-uploaders/index.vue"),
+    meta: {
+      requiresAuth: true,
+      showNavbar: true,
+      showSidebar: true,
+      title: "上传器",
+    },
+  },
+  {
     path: "/novel/auto-tasks",
     name: "menuNovelAutoTasks",
     component: () => import("@/views/novel/auto-tasks/index.vue"),
@@ -458,6 +470,7 @@ export const staticMenuRoutePaths = new Set([
   "/novel/auto-tasks",
   "/novel/auto-intake",
   "/novel/auto-strategies",
+  "/novel/auto-uploaders",
 ])
 
 

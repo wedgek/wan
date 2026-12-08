@@ -1,6 +1,6 @@
 /**
  * 新书自动任务：监测表格、打链接、等上传器、等线上素材、一本书一次搭建。
- * 上传本身由本机「巨量素材上传器」领取任务后执行。
+ * 上传由本机上传器领取。万相按设备空位派书，一台默认同时一本。
  */
 const crypto = require('crypto')
 const fs = require('fs')
@@ -18,6 +18,9 @@ const TICK_MS = 8000
 const REFRESH_GAP_MS = 60 * 1000
 const REFRESH_TIMEOUT_MS = 30 * 60 * 1000
 const VIDEO_WAIT_MS = 60 * 1000
+const UPLOADER_OFFLINE_MS = 45 * 1000
+const UPLOADER_LEASE_MS = 60 * 1000
+const UPLOADER_MAX_ATTEMPTS = 3
 const URL_RE = /https?:\/\/[^\s"'<>\\]+/gi
 const SHEET_DIR = path.join(__dirname, '..', 'data', 'auto-sheets')
 const DEFAULT_DZ_DIR = 'E:\\点众小说\\拉书'
@@ -79,6 +82,20 @@ function copyrightOf(source) {
   return sourceOf(source) === 'fanqie' ? '番茄' : '点众'
 }
 
+function linkPerMinuteMax(source) {
+  return sourceOf(source) === 'fanqie' ? 10000 : 120
+}
+
+function defaultLinkPerMinute(source) {
+  return sourceOf(source) === 'fanqie' ? 3000 : 30
+}
+
+function clampLinkPerMinute(value, source) {
+  const n = Number(value)
+  const fallback = defaultLinkPerMinute(source)
+  return Math.min(linkPerMinuteMax(source), Math.max(1, Number.isFinite(n) && n > 0 ? n : fallback))
+}
+
 function sideOf(source) {
   return sourceOf(source) === 'fanqie' ? 'fanqie' : 'dianzhong'
 }
@@ -110,10 +127,11 @@ function mapStrategy(row) {
     dianzhongLaunchStrategyId: Number(row.dianzhong_launch_strategy_id) || 0,
     fanqieLaunchStrategyId: Number(row.fanqie_launch_strategy_id) || 0,
     convertMd5: Number(row.convert_md5) === 1,
-    linkPerMinute: Math.min(120, Math.max(1, Number(row.link_per_minute) || 30)),
+    linkPerMinute: clampLinkPerMinute(row.link_per_minute, source),
     bookConcurrency: Math.min(5, Math.max(1, Number(row.book_concurrency) || 1)),
     productLibraryMode: row.product_library_mode === 'fixed' ? 'fixed' : 'random',
     productPlatformId: row.product_platform_id || '',
+    preferUploaderId: Number(row.prefer_uploader_id) || 0,
     dianzhongLastFile: row.dianzhong_last_file || '',
     fanqieLastFile: row.fanqie_last_file || '',
     nextCheckAt: row.next_check_at || '',
@@ -174,9 +192,14 @@ function mapBook(row) {
     uploadOk: Number(row.upload_ok) || 0,
     uploadFail: Number(row.upload_fail) || 0,
     uploadTotal: Number(row.upload_total) || 0,
+    launchOk: Number(row.launch_added) || 0,
+    launchFail: Number(row.launch_failed) || 0,
     launchTaskId: row.launch_task_id || 0,
     platformId: row.platform_id || '',
     workerName: row.worker_name || '',
+    uploaderId: Number(row.uploader_id) || 0,
+    uploaderName: row.uploader_name || '',
+    uploadAttempt: Number(row.upload_attempt) || 0,
     copyright: copyrightOf(row.source),
     dramaName: row.drama_name || '',
     createTime: row.created_at || '',
@@ -251,8 +274,9 @@ function normalizeStrategyInput(input, current) {
   const perMinute = Number(src.linkPerMinute != null ? src.linkPerMinute : base.linkPerMinute)
   const concurrency = Number(src.bookConcurrency != null ? src.bookConcurrency : base.bookConcurrency)
   const picked = String(src.source != null ? src.source : base.source || '').trim()
+  const source = picked === 'fanqie' ? 'fanqie' : picked === 'dianzhong' ? 'dianzhong' : ''
   return {
-    source: picked === 'fanqie' ? 'fanqie' : picked === 'dianzhong' ? 'dianzhong' : '',
+    source,
     name: String(src.name != null ? src.name : base.name || '').trim().slice(0, 40),
     enabled: src.enabled != null ? (src.enabled ? 1 : 0) : base.enabled ? 1 : 0,
     intervalMinutes: Math.min(24 * 60, Math.max(5, Number.isFinite(interval) ? interval : 60)),
@@ -263,10 +287,11 @@ function normalizeStrategyInput(input, current) {
     dianzhongLaunchStrategyId: Number(src.dianzhongLaunchStrategyId != null ? src.dianzhongLaunchStrategyId : base.dianzhongLaunchStrategyId) || 0,
     fanqieLaunchStrategyId: Number(src.fanqieLaunchStrategyId != null ? src.fanqieLaunchStrategyId : base.fanqieLaunchStrategyId) || 0,
     convertMd5: src.convertMd5 != null ? (src.convertMd5 ? 1 : 0) : base.convertMd5 ? 1 : 0,
-    linkPerMinute: Math.min(120, Math.max(1, Number.isFinite(perMinute) ? perMinute : 30)),
+    linkPerMinute: clampLinkPerMinute(perMinute, source),
     bookConcurrency: Math.min(5, Math.max(1, Number.isFinite(concurrency) ? concurrency : 1)),
     productLibraryMode: (src.productLibraryMode != null ? src.productLibraryMode : base.productLibraryMode) === 'fixed' ? 'fixed' : 'random',
     productPlatformId: String(src.productPlatformId != null ? src.productPlatformId : base.productPlatformId || '').trim(),
+    preferUploaderId: Number(src.preferUploaderId != null ? src.preferUploaderId : base.preferUploaderId) || 0,
   }
 }
 
@@ -286,6 +311,7 @@ function saveStrategy(input, id) {
          dianzhong_channel_id = ?, fanqie_channel_id = ?,
          dianzhong_launch_strategy_id = ?, fanqie_launch_strategy_id = ?,
          convert_md5 = ?, link_per_minute = ?, book_concurrency = ?, product_library_mode = ?, product_platform_id = ?,
+         prefer_uploader_id = ?,
          next_check_at = CASE WHEN ? = 1 THEN datetime('now') ELSE next_check_at END,
          updated_at = datetime('now')
        WHERE id = ?`,
@@ -305,6 +331,7 @@ function saveStrategy(input, id) {
       next.bookConcurrency,
       next.productLibraryMode,
       next.productPlatformId,
+      next.preferUploaderId,
       enableNow ? 1 : 0,
       id,
     )
@@ -321,7 +348,7 @@ function saveStrategy(input, id) {
          dianzhong_channel_id, fanqie_channel_id,
          dianzhong_launch_strategy_id, fanqie_launch_strategy_id,
          convert_md5, link_per_minute, book_concurrency, product_library_mode, product_platform_id,
-         next_check_at, updated_at
+         prefer_uploader_id, next_check_at, updated_at
        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ? = 1 THEN datetime('now') ELSE '' END, datetime('now'))`,
     )
     .run(
@@ -340,6 +367,7 @@ function saveStrategy(input, id) {
       next.bookConcurrency,
       next.productLibraryMode,
       next.productPlatformId,
+      next.preferUploaderId,
       next.enabled,
     )
   const saved = mapStrategy(getStrategyRow(Number(info.lastInsertRowid)))
@@ -388,6 +416,11 @@ function options() {
     libraries,
     dianzhongChannels: dianzhong.listChannels(),
     fanqieChannels: changdu.listChannels(),
+    uploaders: listUploaders().map((item) => {
+      const copy = { ...item }
+      delete copy.secret
+      return copy
+    }),
     agentToken: agentToken(),
     activeDianzhong: (activeStrategy('dianzhong') || {}).id || 0,
     activeFanqie: (activeStrategy('fanqie') || {}).id || 0,
@@ -433,9 +466,14 @@ function extractUrls(row) {
   return urls
 }
 
-function parseSheetBooks(input) {
+function sheetObjects(input) {
+  if (Array.isArray(input)) return input
   const buf = Buffer.isBuffer(input) ? input : fs.readFileSync(input)
-  const rows = novelImport.parseXlsxBuffer(buf)
+  return novelImport.parseXlsxBuffer(buf)
+}
+
+function parseSheetBooks(input) {
+  const rows = sheetObjects(input)
   const books = []
   const seen = new Set()
   for (const row of rows) {
@@ -741,15 +779,49 @@ function previewBooks(books, source) {
 function previewSheet(input) {
   const buffer = input && input.buffer
   if (!Buffer.isBuffer(buffer) || !buffer.length) return { error: '请上传 xlsx 表格' }
+  let grid
+  try {
+    grid = novelImport.parseXlsxGrid(buffer)
+  } catch (e) {
+    return { error: `表格读不了：${e.message || e}` }
+  }
+  if (!grid.headers.length || !grid.rows.length) return { error: '表格里没有读到内容' }
+  const objects = grid.rows.map((cells) => {
+    const row = {}
+    grid.headers.forEach((header, index) => {
+      if (!header) return
+      row[header] = cells[index] == null ? '' : cells[index]
+    })
+    return row
+  })
   let parsed
   try {
-    parsed = parseSheetBooks(buffer)
+    parsed = parseSheetBooks(objects)
   } catch (e) {
     return { error: `表格读不了：${e.message || e}` }
   }
   const books = previewBooks(parsed, input && input.source)
-  const fresh = books.filter((book) => book.isNew).length
-  return { books, total: parsed.length, fresh, skipped: books.length - fresh }
+  const byId = new Map(books.map((book) => [book.externalBookId, book]))
+  const seen = new Set()
+  const rows = grid.rows.map((cells, index) => {
+    const bookId = cell(objects[index], ['书籍ID', '书ID'])
+    let book = null
+    if (bookId && byId.has(bookId) && !seen.has(bookId)) {
+      seen.add(bookId)
+      book = byId.get(bookId)
+    } else if (bookId && seen.has(bookId)) {
+      book = { blocked: '表格里重复', externalBookId: bookId, bookName: cell(objects[index], ['书籍名称', '书名']) }
+    }
+    return { cells, book }
+  })
+  const fresh = books.filter((book) => book.isNew && !book.blocked).length
+  return {
+    headers: grid.headers,
+    rows,
+    total: books.length,
+    fresh,
+    skipped: books.length - fresh,
+  }
 }
 
 function bookWhere(status) {
@@ -757,6 +829,9 @@ function bookWhere(status) {
   if (status === 'doing') return `b.status NOT IN ('failed', 'done', 'skipped', 'stopped') AND NOT (r.status = 'held' AND b.status = 'pending')`
   if (status === 'failed') return `b.status = 'failed'`
   if (status === 'done') return `b.status = 'done'`
+  if (status === 'stopped') return `b.status = 'stopped'`
+  if (status === 'active') return `b.status NOT IN ('failed', 'done', 'skipped', 'stopped')`
+  if (status === 'closed') return `b.status IN ('stopped', 'failed')`
   return `b.status != 'skipped'`
 }
 
@@ -766,7 +841,8 @@ function listBooks(query) {
   const source = query && query.source ? sourceOf(query.source) : ''
   let status = String((query && (query.status || query.scope)) || '').trim()
   if (status === 'progress') status = 'all'
-  if (!['pending', 'doing', 'failed', 'done', 'all'].includes(status)) status = 'all'
+  if (!['pending', 'doing', 'failed', 'done', 'stopped', 'active', 'closed', 'all'].includes(status)) status = 'all'
+  const order = String((query && query.order) || '').toLowerCase() === 'asc' ? 'ASC' : 'DESC'
   const sourceSql = source ? ' AND b.source = ?' : ''
   const args = source ? [source] : []
   const d = database()
@@ -775,7 +851,8 @@ function listBooks(query) {
        SUM(CASE WHEN r.status = 'held' AND b.status = 'pending' THEN 1 ELSE 0 END) AS pending,
        SUM(CASE WHEN b.status NOT IN ('failed', 'done', 'skipped', 'stopped') AND NOT (r.status = 'held' AND b.status = 'pending') THEN 1 ELSE 0 END) AS doing,
        SUM(CASE WHEN b.status = 'failed' THEN 1 ELSE 0 END) AS failed,
-       SUM(CASE WHEN b.status = 'done' THEN 1 ELSE 0 END) AS done
+       SUM(CASE WHEN b.status = 'done' THEN 1 ELSE 0 END) AS done,
+       SUM(CASE WHEN b.status = 'stopped' THEN 1 ELSE 0 END) AS stopped
      FROM novel_auto_books b
      JOIN novel_auto_runs r ON r.id = b.run_id
      WHERE b.status != 'skipped'${sourceSql}`,
@@ -785,19 +862,23 @@ function listBooks(query) {
     doing: Number(countsRow && countsRow.doing) || 0,
     failed: Number(countsRow && countsRow.failed) || 0,
     done: Number(countsRow && countsRow.done) || 0,
+    stopped: Number(countsRow && countsRow.stopped) || 0,
   }
-  counts.all = counts.pending + counts.doing + counts.failed + counts.done
+  counts.all = counts.pending + counts.doing + counts.failed + counts.done + counts.stopped
   const where = bookWhere(status)
   const total = d.prepare(
     `SELECT COUNT(*) AS n FROM novel_auto_books b JOIN novel_auto_runs r ON r.id = b.run_id WHERE ${where}${sourceSql}`,
   ).get(...args).n
   const list = d.prepare(
-    `SELECT b.*, r.status AS run_status, s.name AS strategy_name
+    `SELECT b.*, r.status AS run_status, s.name AS strategy_name, u.name AS uploader_name,
+            t.added AS launch_added, t.failed AS launch_failed
      FROM novel_auto_books b
      JOIN novel_auto_runs r ON r.id = b.run_id
      LEFT JOIN novel_auto_strategies s ON s.id = r.strategy_id
+     LEFT JOIN novel_auto_uploaders u ON u.id = b.uploader_id
+     LEFT JOIN oceanengine_launch_tasks t ON t.id = b.launch_task_id
      WHERE ${where}${sourceSql}
-     ORDER BY b.id DESC LIMIT ? OFFSET ?`,
+     ORDER BY b.id ${order} LIMIT ? OFFSET ?`,
   ).all(...args, pageSize, (page - 1) * pageSize).map((row) => {
     const book = mapBook(row)
     book.runStatus = row.run_status || ''
@@ -1158,6 +1239,95 @@ function stopSource(source) {
   return { stopped }
 }
 
+function idList(input) {
+  const raw = Array.isArray(input) ? input : input && input.ids
+  return [...new Set((Array.isArray(raw) ? raw : []).map((id) => Number(id)).filter((id) => id > 0))]
+}
+
+function deleteBook(id) {
+  const d = database()
+  const row = d.prepare(
+    `SELECT b.*, r.status AS run_status FROM novel_auto_books b JOIN novel_auto_runs r ON r.id = b.run_id WHERE b.id = ?`,
+  ).get(id)
+  if (!row) return { error: '这本书不在列表里' }
+  const running = ['pending', 'waiting', 'running'].includes(row.status) && !(row.run_status === 'held' && row.status === 'pending')
+  if (running) return { error: '还在执行，先停止再删除' }
+  if (row.run_status === 'held' && row.status === 'pending') return removePendingBook(id)
+  d.prepare('DELETE FROM novel_auto_books WHERE id = ?').run(id)
+  finishIfIdle(row.run_id)
+  return { id: Number(id) }
+}
+
+function deleteBooks(ids) {
+  const wanted = idList(ids)
+  if (!wanted.length) return { error: '请选择要删除的书' }
+  let deleted = 0
+  for (const id of wanted) {
+    const result = deleteBook(id)
+    if (!result.error) deleted += 1
+  }
+  return { deleted, skipped: wanted.length - deleted }
+}
+
+function stopBooks(ids) {
+  const wanted = idList(ids)
+  if (!wanted.length) return { error: '请选择要停止的书' }
+  let stopped = 0
+  for (const id of wanted) {
+    const result = stopBook(id)
+    if (!result.error) stopped += 1
+  }
+  return { stopped, skipped: wanted.length - stopped }
+}
+
+function retryBooks(ids) {
+  const wanted = idList(ids)
+  if (!wanted.length) return { error: '请选择要重试的书' }
+  let retried = 0
+  for (const id of wanted) {
+    const result = retryBook(id)
+    if (!result.error) retried += 1
+  }
+  return { retried, skipped: wanted.length - retried }
+}
+
+const cancelledUploads = new Map()
+
+function rememberUploadCancel(row) {
+  const uploaderId = Number(row && row.uploader_id) || 0
+  const bookId = Number(row && row.id) || 0
+  if (!uploaderId || !bookId) return
+  if (row.step !== 'upload') return
+  if (row.status !== 'waiting' && row.status !== 'running') return
+  if (!cancelledUploads.has(uploaderId)) cancelledUploads.set(uploaderId, new Set())
+  cancelledUploads.get(uploaderId).add(bookId)
+}
+
+function takeUploadCancels(uploaderId) {
+  const id = Number(uploaderId) || 0
+  const pending = cancelledUploads.get(id)
+  const remembered = pending && pending.size ? [...pending] : []
+  if (pending) pending.clear()
+  if (!id) return remembered
+  const rows = database()
+    .prepare(
+      `SELECT id FROM novel_auto_books
+       WHERE uploader_id = ? AND step = 'upload' AND status IN ('stopped', 'skipped')`,
+    )
+    .all(id)
+  if (rows.length) {
+    const marks = rows.map(() => '?').join(',')
+    database()
+      .prepare(
+        `UPDATE novel_auto_books
+         SET uploader_id = 0, worker_name = '', upload_lease_ms = 0, updated_at = datetime('now')
+         WHERE id IN (${marks})`,
+      )
+      .run(...rows.map((row) => row.id))
+  }
+  return [...new Set([...remembered, ...rows.map((row) => row.id)])]
+}
+
 function stopBook(id) {
   const d = database()
   const row = d.prepare(
@@ -1174,7 +1344,14 @@ function stopBook(id) {
       /* 搭建任务已经结束时忽略 */
     }
   }
-  patchBook(id, { status: 'stopped', message: '已手动停止' })
+  rememberUploadCancel(row)
+  patchBook(id, {
+    status: 'stopped',
+    message: '已手动停止',
+    uploaderId: 0,
+    workerName: '',
+    uploadLeaseMs: 0,
+  })
   finishIfIdle(row.run_id)
   return { id: Number(id), status: 'stopped' }
 }
@@ -1228,8 +1405,16 @@ function stopRun(id) {
   const row = d.prepare('SELECT * FROM novel_auto_runs WHERE id = ?').get(id)
   if (!row) return { error: '任务不存在' }
   if (row.status === 'done' || row.status === 'stopped') return mapRun(row)
+  const active = d
+    .prepare(
+      `SELECT * FROM novel_auto_books
+       WHERE run_id = ? AND status IN ('pending', 'waiting', 'running') AND step != 'launch'`,
+    )
+    .all(id)
+  for (const book of active) rememberUploadCancel(book)
   d.prepare(
-    `UPDATE novel_auto_books SET status = 'skipped', message = '任务已停止', updated_at = datetime('now')
+    `UPDATE novel_auto_books
+     SET status = 'skipped', message = '任务已停止', uploader_id = 0, worker_name = '', upload_lease_ms = 0, updated_at = datetime('now')
      WHERE run_id = ? AND status IN ('pending', 'waiting', 'running') AND step != 'launch'`,
   ).run(id)
   d.prepare(
@@ -1247,6 +1432,7 @@ function retryBook(id) {
   d.prepare(
     `UPDATE novel_auto_books
      SET status = ?, step = ?, message = ?, worker_name = '',
+         uploader_id = 0, upload_attempt = 0, upload_lease_ms = 0,
          upload_ok = CASE WHEN ? = 1 THEN 0 ELSE upload_ok END,
          upload_fail = CASE WHEN ? = 1 THEN 0 ELSE upload_fail END,
          upload_total = CASE WHEN ? = 1 THEN 0 ELSE upload_total END,
@@ -1275,7 +1461,7 @@ function patchBook(id, fields) {
     `UPDATE novel_auto_books SET
        local_book_id = ?, step = ?, status = ?, message = ?, detail_json = ?,
        upload_ok = ?, upload_fail = ?, upload_total = ?, launch_task_id = ?, platform_id = ?,
-       worker_name = ?,
+       worker_name = ?, uploader_id = ?, upload_attempt = ?, upload_lease_ms = ?,
        updated_at = datetime('now')
      WHERE id = ?`,
   ).run(
@@ -1290,6 +1476,9 @@ function patchBook(id, fields) {
     fields.launchTaskId != null ? fields.launchTaskId : row.launch_task_id,
     fields.platformId != null ? fields.platformId : row.platform_id,
     fields.workerName != null ? String(fields.workerName).slice(0, 80) : row.worker_name,
+    fields.uploaderId != null ? Number(fields.uploaderId) || 0 : Number(row.uploader_id) || 0,
+    fields.uploadAttempt != null ? Number(fields.uploadAttempt) || 0 : Number(row.upload_attempt) || 0,
+    fields.uploadLeaseMs != null ? Number(fields.uploadLeaseMs) || 0 : Number(row.upload_lease_ms) || 0,
     id,
   )
 }
@@ -1375,6 +1564,7 @@ async function doLinks(book, strategy) {
       status: 'waiting',
       message: '每个充值模板都已有链接，跳过打链接',
     })
+    assignWaitingUploads()
     return
   }
   if (full) {
@@ -1435,8 +1625,9 @@ async function doRefresh(book, strategy) {
     patchBook(book.id, {
       step: 'upload',
       status: 'waiting',
-      message: `链接已齐${extra}，等待下载器`,
+      message: `链接已齐${extra}，等待上传器`,
     })
+    assignWaitingUploads()
     return
   }
   const missing = (result.missing || []).slice(0, 4).join('、')
@@ -1672,45 +1863,413 @@ async function tickRun(run) {
   finishIfIdle(run.id)
 }
 
-function reclaimStaleUploads() {
-  database()
+function uploaderCapacity(row) {
+  return Math.min(3, Math.max(1, Number(row && row.capacity) || 1))
+}
+
+function uploaderOnline(row, now) {
+  const seen = Number(row && row.last_seen_ms) || 0
+  return seen > 0 && (now || nowMs()) - seen <= UPLOADER_OFFLINE_MS
+}
+
+function uploaderAccepts(uploader, source) {
+  const own = String((uploader && uploader.source) || '')
+  return !own || own === sourceOf(source)
+}
+
+function formatSeen(ms) {
+  const n = Number(ms) || 0
+  if (!n) return ''
+  const d = new Date(n)
+  const p = (v) => String(v).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`
+}
+
+function uploaderLoads() {
+  const rows = database()
     .prepare(
-      `UPDATE novel_auto_books
-       SET status = 'waiting', message = '上传器超时，重新等待', updated_at = datetime('now')
-       WHERE step = 'upload' AND status = 'running' AND updated_at < datetime('now', '-30 minutes')`,
+      `SELECT uploader_id,
+              SUM(CASE WHEN step = 'upload' AND status = 'running' THEN 1 ELSE 0 END) AS running,
+              SUM(CASE WHEN step = 'upload' AND status = 'waiting' THEN 1 ELSE 0 END) AS waiting,
+              SUM(CASE WHEN step = 'upload' AND status IN ('waiting', 'running') THEN 1 ELSE 0 END) AS assigned
+       FROM novel_auto_books
+       WHERE uploader_id > 0
+       GROUP BY uploader_id`,
     )
-    .run()
+    .all()
+  const map = new Map()
+  for (const row of rows) {
+    map.set(row.uploader_id, {
+      running: Number(row.running) || 0,
+      waiting: Number(row.waiting) || 0,
+      assigned: Number(row.assigned) || 0,
+    })
+  }
+  return map
+}
+
+function usedSlots(load) {
+  if (!load) return 0
+  return load.running + load.waiting
+}
+
+function mapUploader(row, load) {
+  if (!row) return null
+  const source = row.source === 'fanqie' || row.source === 'dianzhong' ? row.source : ''
+  return {
+    id: row.id,
+    name: row.name || '',
+    deviceId: row.device_id || '',
+    secret: row.secret || '',
+    enabled: Number(row.enabled) === 1,
+    capacity: uploaderCapacity(row),
+    source,
+    copyright: source ? copyrightOf(source) : '不限',
+    online: uploaderOnline(row),
+    lastSeenAt: formatSeen(row.last_seen_ms),
+    running: Number(load && load.running) || 0,
+    waiting: Number(load && load.waiting) || 0,
+    assigned: Number(load && load.assigned) || 0,
+    createTime: row.created_at || '',
+  }
+}
+
+function listUploaders() {
+  const loads = uploaderLoads()
+  return database()
+    .prepare('SELECT * FROM novel_auto_uploaders ORDER BY id')
+    .all()
+    .map((row) => mapUploader(row, loads.get(row.id)))
+}
+
+function uploaderByDevice(deviceId) {
+  const key = String(deviceId || '').trim()
+  if (!key) return null
+  return database().prepare('SELECT * FROM novel_auto_uploaders WHERE device_id = ?').get(key) || null
+}
+
+function touchUploaderSeen(id) {
+  database()
+    .prepare(`UPDATE novel_auto_uploaders SET last_seen_ms = ?, updated_at = datetime('now') WHERE id = ?`)
+    .run(nowMs(), id)
+}
+
+function newUploaderSecret() {
+  return crypto.randomBytes(32).toString('hex')
+}
+
+function newUploaderDeviceId() {
+  const d = database()
+  for (let i = 0; i < 5; i += 1) {
+    const deviceId = `up${crypto.randomBytes(4).toString('hex')}`
+    const exists = d.prepare('SELECT id FROM novel_auto_uploaders WHERE device_id = ?').get(deviceId)
+    if (!exists) return deviceId
+  }
+  return `up${crypto.randomBytes(8).toString('hex')}`
+}
+
+function normalizeUploaderInput(input, current) {
+  const src = input || {}
+  const base = current || {}
+  const capacity = Number(src.capacity != null ? src.capacity : base.capacity)
+  const picked = String(src.source != null ? src.source : base.source || '').trim()
+  return {
+    name: String(src.name != null ? src.name : base.name || '').trim().slice(0, 40),
+    enabled: src.enabled != null ? (src.enabled ? 1 : 0) : base.enabled ? 1 : 0,
+    capacity: Math.min(3, Math.max(1, Number.isFinite(capacity) ? capacity : 1)),
+    source: picked === 'fanqie' ? 'fanqie' : picked === 'dianzhong' ? 'dianzhong' : '',
+  }
+}
+
+function saveUploader(input, id) {
+  const d = database()
+  const current = id ? d.prepare('SELECT * FROM novel_auto_uploaders WHERE id = ?').get(id) : null
+  if (id && !current) return { error: '上传器不存在' }
+  const next = normalizeUploaderInput(input, current ? mapUploader(current) : null)
+  if (!next.name) return { error: '请填写名称' }
+  if (id) {
+    d.prepare(
+      `UPDATE novel_auto_uploaders
+       SET name = ?, enabled = ?, capacity = ?, source = ?, updated_at = datetime('now')
+       WHERE id = ?`,
+    ).run(next.name, next.enabled, next.capacity, next.source, id)
+    assignWaitingUploads()
+    const loads = uploaderLoads()
+    return mapUploader(d.prepare('SELECT * FROM novel_auto_uploaders WHERE id = ?').get(id), loads.get(Number(id)))
+  }
+  const info = d
+    .prepare(
+      `INSERT INTO novel_auto_uploaders (name, device_id, secret, enabled, capacity, source, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, datetime('now'))`,
+    )
+    .run(next.name, newUploaderDeviceId(), newUploaderSecret(), next.enabled, next.capacity, next.source)
+  assignWaitingUploads()
+  const createdId = Number(info.lastInsertRowid)
+  return mapUploader(d.prepare('SELECT * FROM novel_auto_uploaders WHERE id = ?').get(createdId), uploaderLoads().get(createdId))
+}
+
+function resetUploaderSecret(id) {
+  const d = database()
+  const row = d.prepare('SELECT * FROM novel_auto_uploaders WHERE id = ?').get(id)
+  if (!row) return { error: '上传器不存在' }
+  const secret = newUploaderSecret()
+  d.prepare(`UPDATE novel_auto_uploaders SET secret = ?, updated_at = datetime('now') WHERE id = ?`).run(secret, id)
+  return mapUploader(d.prepare('SELECT * FROM novel_auto_uploaders WHERE id = ?').get(id), uploaderLoads().get(Number(id)))
+}
+
+function removeUploader(id) {
+  const d = database()
+  const row = d.prepare('SELECT * FROM novel_auto_uploaders WHERE id = ?').get(id)
+  if (!row) return { error: '上传器不存在' }
+  const books = d
+    .prepare(
+      `SELECT * FROM novel_auto_books
+       WHERE uploader_id = ? AND step = 'upload' AND status IN ('waiting', 'running')`,
+    )
+    .all(id)
+  for (const book of books) {
+    if (book.status === 'running') releaseUploaderBook(book, `${row.name} 已删除，等待其他上传器`)
+    else patchBook(book.id, { uploaderId: 0, workerName: '', uploadLeaseMs: 0, message: '等待上传器上线' })
+  }
+  d.prepare(`UPDATE novel_auto_strategies SET prefer_uploader_id = 0, updated_at = datetime('now') WHERE prefer_uploader_id = ?`).run(id)
+  d.prepare('DELETE FROM novel_auto_uploaders WHERE id = ?').run(id)
+  assignWaitingUploads()
+  return { id: Number(id) }
+}
+
+function releaseUploaderBook(book, reason) {
+  const attempt = (Number(book.upload_attempt) || 0) + 1
+  if (attempt >= UPLOADER_MAX_ATTEMPTS) {
+    patchBook(book.id, {
+      status: 'failed',
+      uploaderId: 0,
+      workerName: '',
+      uploadAttempt: attempt,
+      uploadLeaseMs: 0,
+      message: '上传器多次掉线',
+    })
+    finishIfIdle(book.run_id)
+    return
+  }
+  patchBook(book.id, {
+    status: 'waiting',
+    uploaderId: 0,
+    workerName: '',
+    uploadAttempt: attempt,
+    uploadLeaseMs: 0,
+    message: String(reason || '等待其他上传器').slice(0, 500),
+  })
+}
+
+function reclaimUploaderBooks() {
+  const now = nowMs()
+  const uploaders = database().prepare('SELECT * FROM novel_auto_uploaders').all()
+  const byId = new Map(uploaders.map((row) => [row.id, row]))
+  const rows = database()
+    .prepare(`SELECT * FROM novel_auto_books WHERE step = 'upload' AND status = 'running'`)
+    .all()
+  for (const book of rows) {
+    const uploader = byId.get(book.uploader_id)
+    const offline = !uploader || !uploaderOnline(uploader, now)
+    const leaseDead = now > (Number(book.upload_lease_ms) || 0)
+    if (!offline && !leaseDead) continue
+    const name = (uploader && uploader.name) || book.worker_name || '上传器'
+    releaseUploaderBook(book, offline ? `${name} 离线，等待其他上传器` : `${name} 没有进度，等待其他上传器`)
+  }
+}
+
+function pickUploader(book, uploaders, loads, now, strategyCache, bannedId) {
+  const strategyId = Number(book.strategy_id) || 0
+  if (!strategyCache.has(strategyId)) strategyCache.set(strategyId, strategyId ? getStrategyRow(strategyId) : null)
+  const preferId = Number(strategyCache.get(strategyId) && strategyCache.get(strategyId).prefer_uploader_id) || 0
+  const candidates = uploaders.filter((row) => {
+    if (bannedId && row.id === bannedId) return false
+    if (Number(row.enabled) !== 1 || !uploaderOnline(row, now) || !uploaderAccepts(row, book.source)) return false
+    const load = loads.get(row.id)
+    return uploaderCapacity(row) - usedSlots(load) > 0
+  })
+  if (!candidates.length) return null
+  const prefer = candidates.find((row) => row.id === preferId)
+  if (prefer) return prefer
+  candidates.sort((a, b) => usedSlots(loads.get(a.id)) - usedSlots(loads.get(b.id)) || a.id - b.id)
+  return candidates[0]
+}
+
+function releaseUnclaimed() {
+  const rows = database()
+    .prepare(
+      `SELECT * FROM novel_auto_books
+       WHERE step = 'upload' AND status = 'waiting' AND uploader_id > 0
+         AND updated_at < datetime('now', '-2 minutes')`,
+    )
+    .all()
+  for (const book of rows) {
+    patchBook(book.id, { uploaderId: 0, workerName: '', uploadLeaseMs: 0, message: '上传器未领取，等待其他上传器' })
+  }
+}
+
+function assignWaitingUploads(skip) {
+  releaseUnclaimed()
+  const now = nowMs()
+  const d = database()
+  const uploaders = d.prepare('SELECT * FROM novel_auto_uploaders').all()
+  const loads = uploaderLoads()
+  const byId = new Map(uploaders.map((row) => [row.id, row]))
+  const assigned = d
+    .prepare(
+      `SELECT b.*, r.strategy_id
+       FROM novel_auto_books b
+       JOIN novel_auto_runs r ON r.id = b.run_id
+       WHERE r.status IN ('queued', 'running') AND b.step = 'upload' AND b.status = 'waiting' AND b.uploader_id > 0
+       ORDER BY b.id`,
+    )
+    .all()
+  for (const book of assigned) {
+    const uploader = byId.get(book.uploader_id)
+    const ok = uploader && Number(uploader.enabled) === 1 && uploaderOnline(uploader, now) && uploaderAccepts(uploader, book.source)
+    if (ok) continue
+    patchBook(book.id, { uploaderId: 0, workerName: '', uploadLeaseMs: 0, message: '等待上传器上线' })
+    const load = loads.get(book.uploader_id)
+    if (load) load.waiting = Math.max(0, load.waiting - 1)
+  }
+  for (const uploader of uploaders) {
+    const load = loads.get(uploader.id) || { running: 0, waiting: 0 }
+    let extra = usedSlots(load) - uploaderCapacity(uploader)
+    if (extra <= 0) continue
+    const waitingBooks = d
+      .prepare(
+        `SELECT * FROM novel_auto_books
+         WHERE uploader_id = ? AND step = 'upload' AND status = 'waiting'
+         ORDER BY id DESC`,
+      )
+      .all(uploader.id)
+    for (const book of waitingBooks) {
+      if (extra <= 0) break
+      patchBook(book.id, { uploaderId: 0, workerName: '', uploadLeaseMs: 0, message: '上传器都在忙' })
+      load.waiting = Math.max(0, load.waiting - 1)
+      extra -= 1
+    }
+    loads.set(uploader.id, load)
+  }
+  const open = d
+    .prepare(
+      `SELECT b.*, r.strategy_id
+       FROM novel_auto_books b
+       JOIN novel_auto_runs r ON r.id = b.run_id
+       WHERE r.status IN ('queued', 'running') AND b.step = 'upload' AND b.status = 'waiting' AND b.uploader_id = 0
+       ORDER BY b.id`,
+    )
+    .all()
+  const strategyCache = new Map()
+  for (const book of open) {
+    const pick = pickUploader(book, uploaders, loads, now, strategyCache, skip && skip.get(book.id))
+    if (!pick) {
+      const busy = uploaders.some(
+        (row) => Number(row.enabled) === 1 && uploaderOnline(row, now) && uploaderAccepts(row, book.source),
+      )
+      const message = busy ? '上传器都在忙' : '等待上传器上线'
+      if (book.message !== message || book.uploader_id) {
+        patchBook(book.id, { uploaderId: 0, workerName: '', uploadLeaseMs: 0, message })
+      }
+      continue
+    }
+    patchBook(book.id, {
+      uploaderId: pick.id,
+      workerName: pick.name || '',
+      message: `已分给 ${pick.name}`,
+    })
+    const load = loads.get(pick.id) || { running: 0, waiting: 0 }
+    load.waiting += 1
+    loads.set(pick.id, load)
+  }
+}
+
+function jobsForUploader(uploader) {
+  const rows = database()
+    .prepare(
+      `SELECT b.*, s.convert_md5
+       FROM novel_auto_books b
+       JOIN novel_auto_runs r ON r.id = b.run_id
+       LEFT JOIN novel_auto_strategies s ON s.id = r.strategy_id
+       WHERE b.uploader_id = ? AND b.step = 'upload' AND b.status IN ('waiting', 'running')
+         AND r.status IN ('queued', 'running')
+       ORDER BY b.id`,
+    )
+    .all(uploader.id)
+  return rows.map((row) => ({
+    id: row.id,
+    runId: row.run_id,
+    side: sideOf(row.source),
+    copyright: copyrightOf(row.source),
+    bookId: row.external_book_id || '',
+    bookName: row.book_name || '',
+    convertMd5: Number(row.convert_md5) === 1,
+    onlyNew: true,
+    status: row.status,
+    attempt: Number(row.upload_attempt) || 0,
+    materials: materialsOf(row.materials_json),
+  }))
+}
+
+function uploaderView(uploader) {
+  const fresh = database().prepare('SELECT * FROM novel_auto_uploaders WHERE id = ?').get(uploader.id) || uploader
+  const view = mapUploader(fresh, uploaderLoads().get(fresh.id))
+  delete view.secret
+  return { fresh, view }
+}
+
+function pauseUploader(uploader) {
+  database()
+    .prepare(`UPDATE novel_auto_uploaders SET last_seen_ms = 0, updated_at = datetime('now') WHERE id = ?`)
+    .run(uploader.id)
+  reclaimUploaderBooks()
+  assignWaitingUploads()
+  const { view } = uploaderView(uploader)
+  return { uploader: view, jobs: [], stopped: takeUploadCancels(uploader.id) }
+}
+
+function heartbeatUploader(uploader, input) {
+  const autoOn = input && input.auto
+  if (autoOn === false || autoOn === 0 || autoOn === '0' || autoOn === 'false') return pauseUploader(uploader)
+  const ping = input && (input.ping === true || input.ping === 1 || input.ping === '1' || input.ping === 'true')
+  touchUploaderSeen(uploader.id)
+  if (!ping) {
+    reclaimUploaderBooks()
+    assignWaitingUploads()
+  }
+  const { fresh, view } = uploaderView(uploader)
+  return {
+    uploader: view,
+    jobs: ping ? [] : jobsForUploader(fresh),
+    stopped: ping ? [] : takeUploadCancels(fresh.id),
+  }
 }
 
 async function tickStrategy(strategy) {
-  const limit = Math.min(5, Math.max(1, Number(strategy.bookConcurrency) || 1))
   const runs = database()
     .prepare(`SELECT * FROM novel_auto_runs WHERE strategy_id = ? AND status IN ('queued', 'running') ORDER BY id`)
     .all(strategy.id)
-  let advanced = 0
   for (const run of runs) {
-    if (advanced >= limit) return
     if (run.status === 'queued') {
       database().prepare(`UPDATE novel_auto_runs SET status = 'running', updated_at = datetime('now') WHERE id = ?`).run(run.id)
       run.status = 'running'
     }
-    const books = database().prepare('SELECT * FROM novel_auto_books WHERE run_id = ? ORDER BY id').all(run.id)
-    const launching = books.find((row) => row.step === 'launch' && row.status === 'running')
-    if (launching) {
-      await advanceBook(launching, run, strategy)
-      advanced += 1
-      finishIfIdle(run.id)
-      continue
-    }
-    const next = books.find((row) => {
-      if (!bookOpen(row) || row.step === 'upload') return false
-      if (row.step === 'refresh' || row.step === 'videos') return bookDue(row)
-      return row.step === 'import' || row.step === 'links' || row.step === 'launch'
-    })
-    if (next) {
+    while (true) {
+      const books = database().prepare('SELECT * FROM novel_auto_books WHERE run_id = ? ORDER BY id').all(run.id)
+      const launching = books.find((row) => row.step === 'launch' && row.status === 'running')
+      if (launching) {
+        await advanceBook(launching, run, strategy)
+        break
+      }
+      const next = books.find((row) => {
+        if (!bookOpen(row) || row.step === 'upload') return false
+        if (row.step === 'refresh' || row.step === 'videos') return bookDue(row)
+        return row.step === 'import' || row.step === 'links' || row.step === 'launch'
+      })
+      if (!next) break
       await advanceBook(next, run, strategy)
-      advanced += 1
     }
+    const books = database().prepare('SELECT * FROM novel_auto_books WHERE run_id = ? ORDER BY id').all(run.id)
     const waiting = books.filter((row) => bookOpen(row) && row.step === 'upload').length
     if (waiting) touchRun(run.id, `等待上传器处理 ${waiting} 本书`)
     finishIfIdle(run.id)
@@ -1722,7 +2281,8 @@ async function tick() {
   ticking = true
   try {
     ensureDefaultStrategy()
-    reclaimStaleUploads()
+    reclaimUploaderBooks()
+    assignWaitingUploads()
     absorbPending()
     const rows = database().prepare(`SELECT * FROM novel_auto_strategies WHERE enabled = 1 ORDER BY id`).all()
     for (const row of rows) {
@@ -1746,34 +2306,17 @@ function start() {
   }, 3000).unref()
 }
 
-function pendingUploads() {
-  const rows = database()
-    .prepare(
-      `SELECT b.*, r.xlsx_path, r.user_id, s.convert_md5
-       FROM novel_auto_books b
-       JOIN novel_auto_runs r ON r.id = b.run_id
-       LEFT JOIN novel_auto_strategies s ON s.id = r.strategy_id
-       WHERE r.status IN ('running', 'queued') AND b.step = 'upload' AND b.status IN ('waiting', 'running')
-       ORDER BY b.id`,
-    )
-    .all()
-  return rows.map((row) => ({
-    id: row.id,
-    runId: row.run_id,
-    side: sideOf(row.source),
-    copyright: copyrightOf(row.source),
-    xlsxPath: row.xlsx_path || '',
-    bookId: row.external_book_id || '',
-    bookName: row.book_name || '',
-    convertMd5: Number(row.convert_md5) === 1,
-    onlyNew: true,
-    status: row.status,
-    workerName: row.worker_name || '',
-    materials: materialsOf(row.materials_json),
-  }))
+function pendingUploads(uploader) {
+  touchUploaderSeen(uploader.id)
+  reclaimUploaderBooks()
+  assignWaitingUploads()
+  const fresh = database().prepare('SELECT * FROM novel_auto_uploaders WHERE id = ?').get(uploader.id)
+  const current = fresh || uploader
+  return { jobs: jobsForUploader(current), stopped: takeUploadCancels(current.id) }
 }
 
-function claimUploads(ids, workerName) {
+function claimUploads(uploader, ids) {
+  touchUploaderSeen(uploader.id)
   const wanted = [...new Set((Array.isArray(ids) ? ids : []).map((id) => Number(id)).filter((id) => id > 0))]
   if (!wanted.length) return { claimed: [] }
   const d = database()
@@ -1781,45 +2324,62 @@ function claimUploads(ids, workerName) {
   const rows = d
     .prepare(
       `SELECT id FROM novel_auto_books
-       WHERE id IN (${marks}) AND step = 'upload' AND status = 'waiting'`,
+       WHERE id IN (${marks}) AND uploader_id = ? AND step = 'upload' AND status = 'waiting'`,
     )
-    .all(...wanted)
+    .all(...wanted, uploader.id)
   const claimed = rows.map((row) => row.id)
-  const worker = String(workerName || '').trim().slice(0, 80)
   if (claimed.length) {
+    const name = String(uploader.name || '').slice(0, 80)
     d.prepare(
-      `UPDATE novel_auto_books SET status = 'running', message = ?, worker_name = ?, updated_at = datetime('now')
+      `UPDATE novel_auto_books
+       SET status = 'running', message = ?, worker_name = ?, upload_lease_ms = ?, updated_at = datetime('now')
        WHERE id IN (${claimed.map(() => '?').join(',')})`,
-    ).run(worker ? `${worker} 处理中` : '下载器处理中', worker, ...claimed)
+    ).run(`${name} 上传中`, name, nowMs() + UPLOADER_LEASE_MS, ...claimed)
   }
   return { claimed }
 }
 
-function reportUpload(input) {
+function reportRetryable(input) {
+  const flag = input && input.retryable
+  return flag === true || flag === 1 || flag === '1' || flag === 'true'
+}
+
+function reportUpload(uploader, input) {
+  touchUploaderSeen(uploader.id)
   const id = Number(input && input.id) || 0
   const row = database().prepare('SELECT * FROM novel_auto_books WHERE id = ?').get(id)
   if (!row || row.step !== 'upload') return { error: '没有这条待上传的书' }
+  if (row.status === 'stopped' || row.status === 'skipped' || Number(row.uploader_id) !== Number(uploader.id)) {
+    return { error: '这本书没有分给这台上传器' }
+  }
   const status = String((input && input.status) || '').trim()
-  const ok = Number(input && input.ok) || 0
+  const okCount = Number(input && input.ok) || 0
   const fail = Number(input && input.fail) || 0
-  const total = Number(input && input.total) || ok + fail
+  const total = Number(input && input.total) || okCount + fail
   const message = String((input && input.message) || '').trim()
   if (status === 'running') {
     patchBook(id, {
       status: 'running',
-      uploadOk: ok,
+      uploadOk: okCount,
       uploadFail: fail,
       uploadTotal: total,
-      message: message || `上传中 ${ok}/${total || '?'}`,
+      uploadLeaseMs: nowMs() + UPLOADER_LEASE_MS,
+      message: message || `上传中 ${okCount}/${total || '?'}`,
     })
     return mapBook(database().prepare('SELECT * FROM novel_auto_books WHERE id = ?').get(id))
   }
-  if (status === 'failed' || (status === 'done' && ok <= 0 && fail > 0)) {
+  if (status === 'failed' || (status === 'done' && okCount <= 0 && fail > 0)) {
+    if (status === 'failed' && reportRetryable(input)) {
+      releaseUploaderBook(row, message || `${uploader.name} 上传中断，等待其他上传器`)
+      assignWaitingUploads(new Map([[row.id, Number(uploader.id)]]))
+      return mapBook(database().prepare('SELECT * FROM novel_auto_books WHERE id = ?').get(id))
+    }
     patchBook(id, {
       status: 'failed',
-      uploadOk: ok,
+      uploadOk: okCount,
       uploadFail: fail,
       uploadTotal: total,
+      uploadLeaseMs: 0,
       message: message || '上传失败',
     })
     finishIfIdle(row.run_id)
@@ -1829,12 +2389,14 @@ function reportUpload(input) {
     patchBook(id, {
       step: 'videos',
       status: 'pending',
-      uploadOk: ok,
+      uploadOk: okCount,
       uploadFail: fail,
       uploadTotal: total,
-      message: message || (fail ? `上传完成，失败 ${fail} 条` : `上传完成 ${ok} 条`),
+      uploadLeaseMs: 0,
+      message: message || (fail ? `上传完成，失败 ${fail} 条` : `上传完成 ${okCount} 条`),
       detail: { nextAt: 0 },
     })
+    assignWaitingUploads()
     return mapBook(database().prepare('SELECT * FROM novel_auto_books WHERE id = ?').get(id))
   }
   return { error: '状态只接受 running、done、partial、failed' }
@@ -1853,6 +2415,13 @@ module.exports = {
   runDetail,
   stopRun,
   retryBook,
+  listUploaders,
+  saveUploader,
+  removeUploader,
+  resetUploaderSecret,
+  uploaderByDevice,
+  heartbeatUploader,
+  pauseUploader,
   pendingUploads,
   claimUploads,
   reportUpload,
@@ -1865,6 +2434,9 @@ module.exports = {
   startBook,
   stopBook,
   stopSource,
+  stopBooks,
+  retryBooks,
+  deleteBooks,
   removePendingBook,
   intakeSheet,
   isNewBook,

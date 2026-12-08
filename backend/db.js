@@ -910,9 +910,10 @@ function ensureNovelMenus(dbi) {
     { parentId: launchId, name: '书籍', path: '/novel/books', component: 'novelBooks', icon: 'Notebook', sort: 5, perm: 'novel:books:list', visible: 0 },
     { parentId: launchId, name: '推广模板', path: '/novel/promo-templates', component: 'novelPromoTemplates', icon: 'Ticket', sort: 6, perm: 'novel:promo:list', visible: 0 },
     { parentId: launchId, name: '同步记录', path: '/novel/sync', component: 'novelSync', icon: 'Upload', sort: 7, perm: 'novel:sync:list', visible: 0 },
-    { parentId: autoId, name: '拉书', path: '/novel/auto-tasks', component: 'novelAutoIntake', icon: 'Download', sort: 3, perm: 'novel:ocean-product:list', visible: 0 },
+    { parentId: autoId, name: '上传器', path: '/novel/auto-uploaders', component: 'novelAutoUploaders', icon: 'Monitor', sort: 1, perm: 'novel:ocean-product:list', visible: 1 },
     { parentId: autoId, name: '策略', path: '/novel/auto-strategies', component: 'novelAutoStrategies', icon: 'Collection', sort: 2, perm: 'novel:ocean-product:list', visible: 1 },
-    { parentId: autoId, name: '任务', path: '/novel/auto-tasks', component: 'novelAutoTasks', icon: 'List', sort: 1, perm: 'novel:ocean-product:list', visible: 1 },
+    { parentId: autoId, name: '任务', path: '/novel/auto-tasks', component: 'novelAutoTasks', icon: 'List', sort: 3, perm: 'novel:ocean-product:list', visible: 1 },
+    { parentId: autoId, name: '拉书', path: '/novel/auto-tasks', component: 'novelAutoIntake', icon: 'Download', sort: 4, perm: 'novel:ocean-product:list', visible: 0 },
   ]
   for (const page of pages) upsert({ ...page, type: 2 })
   dbi.prepare(`UPDATE menus SET name = '批量基建' WHERE path = '/novel/ocean-launch'`).run()
@@ -928,7 +929,7 @@ function ensureNovelMenus(dbi) {
   grantGroup(materialId, ['novelDouyinParse', 'novelMaterials', 'novelOceanUpload', 'novelProductImages'])
   grantGroup(configId, ['novelOceanSettings', 'novelOceanAccounts', 'novelRechargeTemplates', 'novelOceanEvents', 'novelOceanMiniApps', 'novelOceanSites', 'novelOceanTitles', 'novelOceanBids'])
   grantGroup(launchId, ['novelPromoLinks', 'novelOceanProducts', 'novelOceanStrategies', 'novelOceanLaunch', 'novelBooks', 'novelPromoTemplates', 'novelSync'])
-  grantGroup(autoId, ['novelAutoIntake', 'novelAutoStrategies', 'novelAutoTasks'])
+  grantGroup(autoId, ['novelAutoIntake', 'novelAutoStrategies', 'novelAutoTasks', 'novelAutoUploaders'])
   const oceanMenus = dbi
     .prepare(`SELECT id FROM menus WHERE component_name IN ('novelOceanProducts', 'novelOceanStrategies', 'novelOceanLaunch', 'novelOceanUpload', 'novelProductImages', 'novelOceanSettings', 'novelOceanEvents', 'novelOceanMiniApps', 'novelOceanSites', 'novelOceanTitles', 'novelOceanBids')`)
     .all()
@@ -963,7 +964,7 @@ function ensureNovelMenus(dbi) {
     for (const role of uploadRoles) grantUpload.run(role.role_id, uploadMenu.id)
   }
   const autoMenus = dbi
-    .prepare(`SELECT id FROM menus WHERE component_name IN ('novelGroupAuto', 'novelAutoIntake', 'novelAutoStrategies', 'novelAutoTasks')`)
+    .prepare(`SELECT id FROM menus WHERE component_name IN ('novelGroupAuto', 'novelAutoIntake', 'novelAutoStrategies', 'novelAutoTasks', 'novelAutoUploaders')`)
     .all()
   if (autoMenus.length) {
     const sources = dbi
@@ -1493,6 +1494,26 @@ function ensureNovelSchema(dbi) {
   ensureColumn(dbi, 'novel_auto_books', 'is_new', 'INTEGER NOT NULL DEFAULT 1')
   ensureColumn(dbi, 'novel_auto_strategies', 'book_concurrency', 'INTEGER NOT NULL DEFAULT 1')
   ensureColumn(dbi, 'novel_auto_strategies', 'source', "TEXT NOT NULL DEFAULT ''")
+  ensureColumn(dbi, 'novel_auto_strategies', 'prefer_uploader_id', 'INTEGER NOT NULL DEFAULT 0')
+  ensureColumn(dbi, 'novel_auto_books', 'uploader_id', 'INTEGER NOT NULL DEFAULT 0')
+  ensureColumn(dbi, 'novel_auto_books', 'upload_attempt', 'INTEGER NOT NULL DEFAULT 0')
+  ensureColumn(dbi, 'novel_auto_books', 'upload_lease_ms', 'INTEGER NOT NULL DEFAULT 0')
+  dbi.exec(`
+    CREATE TABLE IF NOT EXISTS novel_auto_uploaders (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL DEFAULT '',
+      device_id TEXT NOT NULL DEFAULT '',
+      secret TEXT NOT NULL DEFAULT '',
+      enabled INTEGER NOT NULL DEFAULT 1,
+      capacity INTEGER NOT NULL DEFAULT 1,
+      source TEXT NOT NULL DEFAULT '',
+      work_dir TEXT NOT NULL DEFAULT '',
+      last_seen_ms INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT DEFAULT (datetime('now')),
+      updated_at TEXT
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_novel_auto_uploaders_device ON novel_auto_uploaders(device_id);
+  `)
 }
 
 /** 对话等产品图：按用户隔离的产品库条目（多图 URL 存 JSON 数组） */

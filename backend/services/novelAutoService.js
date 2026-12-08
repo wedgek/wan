@@ -17,6 +17,7 @@ const AGENT_TOKEN_KEY = 'novel_auto_agent_token'
 const TICK_MS = 8000
 const REFRESH_GAP_MS = 60 * 1000
 const REFRESH_TIMEOUT_MS = 30 * 60 * 1000
+const REFRESH_CREATE_RETRIES = 2
 const VIDEO_WAIT_MS = 60 * 1000
 const UPLOADER_OFFLINE_MS = 45 * 1000
 const UPLOADER_LEASE_MS = 60 * 1000
@@ -1480,6 +1481,16 @@ function stopRun(id) {
   return mapRun(d.prepare('SELECT * FROM novel_auto_runs WHERE id = ?').get(id))
 }
 
+function withoutRefreshClock(raw) {
+  const detail = parseDetail(raw)
+  delete detail.refreshStartedAt
+  delete detail.nextAt
+  delete detail.createRetries
+  delete detail.lastRefresh
+  delete detail.createWarnings
+  return Object.keys(detail).length ? JSON.stringify(detail) : ''
+}
+
 function retryBook(id) {
   const d = database()
   const row = d.prepare('SELECT * FROM novel_auto_books WHERE id = ?').get(id)
@@ -1488,7 +1499,7 @@ function retryBook(id) {
   const again = step === 'upload'
   d.prepare(
     `UPDATE novel_auto_books
-     SET status = ?, step = ?, message = ?, worker_name = '',
+     SET status = ?, step = ?, message = ?, detail_json = ?, worker_name = '',
          uploader_id = 0, upload_attempt = 0, upload_lease_ms = 0,
          upload_ok = CASE WHEN ? = 1 THEN 0 ELSE upload_ok END,
          upload_fail = CASE WHEN ? = 1 THEN 0 ELSE upload_fail END,
@@ -1496,7 +1507,17 @@ function retryBook(id) {
          launch_task_id = CASE WHEN ? = 'launch' THEN 0 ELSE launch_task_id END,
          updated_at = datetime('now')
      WHERE id = ?`,
-  ).run(again ? 'waiting' : 'pending', step, again ? '等待下载器重新领取' : '准备重试', again ? 1 : 0, again ? 1 : 0, again ? 1 : 0, step, id)
+  ).run(
+    again ? 'waiting' : 'pending',
+    step,
+    again ? '等待下载器重新领取' : '准备重试',
+    withoutRefreshClock(row.detail_json),
+    again ? 1 : 0,
+    again ? 1 : 0,
+    again ? 1 : 0,
+    step,
+    id,
+  )
   d.prepare(
     `UPDATE novel_auto_runs SET status = 'queued', finished_at = NULL, message = '继续执行', updated_at = datetime('now') WHERE id = ?`,
   ).run(row.run_id)
@@ -1630,7 +1651,7 @@ async function doLinks(book, strategy) {
       step: 'refresh',
       status: 'pending',
       message: '每个充值模板都已有链接，不再重复创建',
-      detail: { nextAt: 0 },
+      detail: { nextAt: 0, createWarnings: [] },
     })
     return
   }
@@ -1639,45 +1660,58 @@ async function doLinks(book, strategy) {
     step: 'refresh',
     status: 'pending',
     message: `新建 ${result.created || 0} 条，已有 ${result.skipped || 0} 条跳过${warn ? `。${warn}` : ''}`,
-    detail: { nextAt: 0 },
+    detail: { nextAt: 0, createWarnings: (result.warnings || []).slice(0, 4) },
   })
+}
+
+function refreshLeftText(started) {
+  const left = REFRESH_TIMEOUT_MS - (nowMs() - (Number(started) || nowMs()))
+  const min = Math.max(1, Math.ceil(left / 60000))
+  return `最多再等 ${min} 分钟`
+}
+
+function refreshGapText(result) {
+  const missing = (result && result.missing) || []
+  if (!missing.length) return '链接还没齐'
+  const absent = new Set((result && result.absent) || [])
+  const pending = new Set((result && result.pending) || [])
+  return missing
+    .slice(0, 4)
+    .map((name) => {
+      if (absent.has(name)) return `${name} 没打成`
+      if (pending.has(name)) return `${name} 已打，链接还没回来`
+      return name
+    })
+    .join('、')
+}
+
+function refreshWarnings(detail, created) {
+  const rows = []
+    .concat((detail && detail.createWarnings) || [])
+    .concat((created && created.warnings) || [])
+  if (created && created.error && !created.created) rows.push(created.error)
+  return [...new Set(rows.map((item) => String(item || '').trim()).filter(Boolean))].slice(-4)
+}
+
+function refreshNote(result, detail) {
+  const parts = [refreshGapText(result)]
+  const warns = refreshWarnings(detail)
+  const extra = result && result.warning ? String(result.warning).trim() : ''
+  if (extra && !warns.includes(extra)) warns.push(extra)
+  if (warns.length) parts.push(warns.join('；'))
+  return parts.filter(Boolean).join('。')
 }
 
 async function doRefresh(book, strategy) {
   const detail = parseDetail(book.detail_json)
   if (detail.nextAt && nowMs() < detail.nextAt) return
   const started = Number(detail.refreshStartedAt) || nowMs()
-  if (nowMs() - started > REFRESH_TIMEOUT_MS) {
-    patchBook(book.id, {
-      status: 'failed',
-      message: detail.lastRefresh ? `刷新超过 30 分钟。${detail.lastRefresh}` : '刷新超过 30 分钟，链接还没齐',
-      detail: { refreshStartedAt: started },
-    })
-    return
-  }
-  patchBook(book.id, { status: 'running', message: '正在刷新链接', detail: { refreshStartedAt: started } })
-  let result
-  try {
-    result = await novelApi.autoRefreshBookLinks({
-      source: promoSource(book.source),
-      externalBookId: book.external_book_id,
-      localBookId: book.local_book_id,
-      channelId: channelFor(strategy, book.source),
-    })
-  } catch (e) {
-    patchBook(book.id, {
-      status: 'pending',
-      step: 'refresh',
-      message: e.message || '刷新失败',
-      detail: { nextAt: nowMs() + REFRESH_GAP_MS, refreshStartedAt: started },
-    })
-    return
-  }
-  if (result.error && !result.templateCount) {
-    patchBook(book.id, { status: 'failed', message: result.error, detail: { refreshStartedAt: started } })
-    return
-  }
-  if (result.ready) {
+  let retries = Number(detail.createRetries) || 0
+  const source = promoSource(book.source)
+  const channelId = channelFor(strategy, book.source)
+  const localBookId = book.local_book_id
+
+  const finishReady = (result) => {
     const extra = result.monitorMissing ? `，${result.monitorMissing} 条还没有监测链接` : ''
     patchBook(book.id, {
       step: 'upload',
@@ -1685,16 +1719,142 @@ async function doRefresh(book, strategy) {
       message: `链接已齐${extra}，等待上传器`,
     })
     assignWaitingUploads()
+  }
+  const finishPartial = (result) => {
+    patchBook(book.id, {
+      step: 'upload',
+      status: 'waiting',
+      message: `缺的档位先跳过：${refreshNote(result, detail)}。其余继续，等待上传器`,
+      detail: { refreshStartedAt: started, createRetries: retries, createWarnings: refreshWarnings(detail) },
+    })
+    assignWaitingUploads()
+  }
+  const holdRefresh = (result, message) => {
+    const note = message || `${refreshNote(result, detail)}，${refreshLeftText(started)}`
+    patchBook(book.id, {
+      status: 'pending',
+      step: 'refresh',
+      message: note,
+      detail: {
+        nextAt: nowMs() + REFRESH_GAP_MS,
+        refreshStartedAt: started,
+        createRetries: retries,
+        createWarnings: refreshWarnings(detail),
+        lastRefresh: note,
+      },
+    })
+  }
+
+  patchBook(book.id, { status: 'running', message: '正在刷新链接', detail: { refreshStartedAt: started } })
+  let result
+  try {
+    result = await novelApi.autoRefreshBookLinks({
+      source,
+      externalBookId: book.external_book_id,
+      localBookId,
+      channelId,
+    })
+  } catch (e) {
+    const note = e.message || '刷新失败'
+    if (nowMs() - started > REFRESH_TIMEOUT_MS) {
+      const local = novelApi.autoLinkStatus(localBookId, source, channelId)
+      if (local && local.readyCount > 0) {
+        finishPartial({ ...local, warning: note })
+        return
+      }
+      patchBook(book.id, {
+        status: 'failed',
+        message: `刷新超过 30 分钟。${note}`,
+        detail: { refreshStartedAt: started, createRetries: retries, createWarnings: refreshWarnings(detail) },
+      })
+      return
+    }
+    holdRefresh(null, `${note}，${refreshLeftText(started)}`)
     return
   }
-  const missing = (result.missing || []).slice(0, 4).join('、')
-  const waitText = result.warning || `还缺 ${result.templateCount - result.readyCount} 个档位${missing ? `：${missing}` : ''}`
-  patchBook(book.id, {
-    status: 'pending',
-    step: 'refresh',
-    message: waitText,
-    detail: { nextAt: nowMs() + REFRESH_GAP_MS, refreshStartedAt: started, lastRefresh: waitText },
-  })
+  if (bookStopped(book.id)) return
+  if (result.error && !result.templateCount) {
+    const local = novelApi.autoLinkStatus(localBookId, source, channelId)
+    if (local && local.ready) {
+      finishReady(local)
+      return
+    }
+    if (local && local.readyCount > 0 && nowMs() - started > REFRESH_TIMEOUT_MS) {
+      finishPartial({ ...local, warning: result.error })
+      return
+    }
+    if (nowMs() - started > REFRESH_TIMEOUT_MS) {
+      patchBook(book.id, {
+        status: 'failed',
+        message: `刷新超过 30 分钟。${result.error}`,
+        detail: { refreshStartedAt: started, createRetries: retries, createWarnings: refreshWarnings(detail) },
+      })
+      return
+    }
+    holdRefresh(local && local.templateCount ? local : null, `${result.error}，${refreshLeftText(started)}`)
+    return
+  }
+  if (result.ready) {
+    finishReady(result)
+    return
+  }
+
+  const timedOut = nowMs() - started > REFRESH_TIMEOUT_MS
+  if (!timedOut && (result.absent || []).length && retries < REFRESH_CREATE_RETRIES) {
+    patchBook(book.id, {
+      status: 'running',
+      message: '正在补打缺的档位',
+      detail: { refreshStartedAt: started, createRetries: retries },
+    })
+    let created = null
+    try {
+      created = await novelApi.autoCreateBookLinks({
+        source,
+        externalBookId: book.external_book_id,
+        bookName: book.book_name,
+        store: book.store,
+        channelId,
+        pause: () => pauseLinks(strategy.linkPerMinute),
+      })
+    } catch (e) {
+      created = { error: e.message || '补打链接失败', warnings: [e.message || '补打链接失败'] }
+    }
+    if (bookStopped(book.id)) return
+    retries += 1
+    detail.createWarnings = refreshWarnings(detail, created)
+    const bookId = (created && created.localBookId) || localBookId
+    const local = novelApi.autoLinkStatus(bookId, source, channelId)
+    result = local && local.templateCount ? local : result
+    if (created && created.error && !created.created && !(result.readyCount > 0)) {
+      patchBook(book.id, {
+        status: 'failed',
+        message: created.error,
+        detail: { refreshStartedAt: started, createRetries: retries, createWarnings: detail.createWarnings },
+      })
+      return
+    }
+    if (result.ready) {
+      finishReady(result)
+      return
+    }
+  }
+
+  const absentLeft = (result.absent || []).length > 0
+  const pathLeft = (result.pending || []).length > 0
+  const settled = absentLeft && !pathLeft && retries >= REFRESH_CREATE_RETRIES
+  if ((timedOut || settled) && result.readyCount > 0) {
+    finishPartial(result)
+    return
+  }
+  if (timedOut) {
+    patchBook(book.id, {
+      status: 'failed',
+      message: `刷新超过 30 分钟。${refreshNote(result, detail)}`,
+      detail: { refreshStartedAt: started, createRetries: retries, createWarnings: refreshWarnings(detail), lastRefresh: refreshNote(result, detail) },
+    })
+    return
+  }
+  holdRefresh(result)
 }
 
 async function doVideos(book, strategy) {

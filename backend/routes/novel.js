@@ -3030,27 +3030,69 @@ function linkPathReady(source, path) {
   return true
 }
 
+function expectedPromoName(source, templateName, appLabel) {
+  if (source === 'changdu') return changdu.legalPromoName(changdu.publicConfigPromoName(templateName, appLabel))
+  return dianzhong.publicConfigPromoName(templateName)
+}
+
+function linkMatchesTemplate(row, tpl, source, appLabel) {
+  const batch = String((tpl && tpl.batch_id) || '').trim()
+  if (batch && String((row && row.goods_batch_id) || '').trim() === batch) return 'batch'
+  const name = String((row && row.name) || '').trim()
+  const tplName = String((tpl && tpl.name) || '').trim()
+  if (!name || !tplName) return ''
+  const expected = expectedPromoName(source, tpl.name, appLabel)
+  if (expected && name === expected) return 'name'
+  if (name === tplName || name.endsWith(`-${tplName}`)) return 'name'
+  return ''
+}
+
 function autoLinkStatus(localBookId, source, channelId) {
   const d = database()
   const src = source === 'changdu' ? 'changdu' : 'dianzhong'
   const channel = autoResolveChannel(src, channelId)
-  if (channel.error) return { ready: false, error: channel.error, templateCount: 0, readyCount: 0, missing: [], monitorMissing: 0 }
+  if (channel.error) {
+    return { ready: false, error: channel.error, templateCount: 0, readyCount: 0, missing: [], absent: [], pending: [], monitorMissing: 0 }
+  }
   const templates = autoTemplates(d, src, channel.channelId)
+  const appLabel = src === 'changdu' ? ((changdu.findChannel(channel.channelId) || {}).label || '') : ''
   const links = d
     .prepare(
-      `SELECT goods_batch_id, path, url, referral_id, monitor1, monitor2
+      `SELECT id, name, goods_batch_id, path, url, referral_id, monitor1, monitor2
        FROM novel_promo_links
        WHERE book_id = ? AND IFNULL(source, 'dianzhong') = ? AND status != 'inactive'`,
     )
     .all(localBookId, src)
-  const readyLinks = links.filter((row) => row.referral_id && linkPathReady(src, row.path || row.url))
-  const readyBatches = new Set(readyLinks.map((row) => String(row.goods_batch_id || '')).filter(Boolean))
-  const missing = templates.filter((row) => !readyBatches.has(String(row.batch_id)))
+  const missing = []
+  const absent = []
+  const pending = []
+  const readyLinks = []
+  for (const tpl of templates) {
+    const label = String(tpl.name || tpl.batch_id || '').trim()
+    const hits = links.filter((row) => linkMatchesTemplate(row, tpl, src, appLabel))
+    const readyHit = hits.find((row) => row.referral_id && linkPathReady(src, row.path || row.url))
+    if (readyHit) {
+      readyLinks.push(readyHit)
+      const batch = String(tpl.batch_id || '').trim()
+      if (batch && !String(readyHit.goods_batch_id || '').trim() && !links.some((row) => String(row.goods_batch_id || '').trim() === batch)) {
+        d.prepare(
+          `UPDATE novel_promo_links SET goods_batch_id = ?, updated_at = datetime('now') WHERE id = ? AND IFNULL(goods_batch_id, '') = ''`,
+        ).run(batch, readyHit.id)
+        readyHit.goods_batch_id = batch
+      }
+      continue
+    }
+    if (hits.length) pending.push(label)
+    else absent.push(label)
+    missing.push(label)
+  }
   return {
     ready: templates.length > 0 && missing.length === 0,
     templateCount: templates.length,
     readyCount: templates.length - missing.length,
-    missing: missing.map((row) => row.name || row.batch_id),
+    missing,
+    absent,
+    pending,
     monitorMissing: readyLinks.filter((row) => !row.monitor1 && !row.monitor2).length,
     channelId: channel.channelId,
     error: templates.length ? '' : src === 'changdu' ? '该应用没有投入使用的付费面板' : '该账号没有投入使用的充值模板',
@@ -3094,20 +3136,7 @@ async function autoCreateBookLinks(input) {
     )
     .all(localBookId, source)
   const appLabel = source === 'changdu' ? ((changdu.findChannel(channelId) || {}).label || '') : ''
-  const covered = (tpl) => {
-    const batch = String(tpl.batch_id || '')
-    const tplName = String(tpl.name || '').trim()
-    const expected = source === 'changdu'
-      ? changdu.legalPromoName(changdu.publicConfigPromoName(tpl.name, appLabel))
-      : dianzhong.publicConfigPromoName(tpl.name)
-    return existing.some((row) => {
-      if (batch && String(row.goods_batch_id || '') === batch) return true
-      const name = String(row.name || '').trim()
-      if (!name) return false
-      if (expected && name === expected) return true
-      return Boolean(tplName && (name === tplName || name.endsWith(`-${tplName}`)))
-    })
-  }
+  const covered = (tpl) => existing.some((row) => linkMatchesTemplate(row, tpl, source, appLabel))
   if (templates.every((tpl) => covered(tpl))) {
     const status = autoLinkStatus(localBookId, source, channelId)
     return {

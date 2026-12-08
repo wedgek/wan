@@ -951,7 +951,19 @@ onUnmounted(() => {
 })
 </script>
 
-<style scoped>
+<style scoped lang="scss">
+@use "../novel-page.scss";
+
+/* 工具条下面紧挨批量条，底部不封口；和表格的 12px 仍由批量条自己留 */
+.novel-auto-tasks .page-table-header {
+  border-bottom: none;
+  border-radius: 4px 4px 0 0;
+}
+
+.novel-auto-tasks.has-toolbar .page-table-box {
+  margin-top: 0;
+}
+
 .novel-auto-tasks :deep(.copyright-tabs .el-tabs__header) {
   margin: 0 0 12px;
 }

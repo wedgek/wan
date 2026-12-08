@@ -76,6 +76,13 @@ function sourceOf(raw) {
   return raw === 'fanqie' || raw === 'changdu' ? 'fanqie' : 'dianzhong'
 }
 
+function storeSource(store) {
+  const text = String(store || '')
+  if (/番茄|常读/.test(text)) return 'fanqie'
+  if (/点众/.test(text)) return 'dianzhong'
+  return ''
+}
+
 function promoSource(source) {
   return sourceOf(source) === 'fanqie' ? 'changdu' : 'dianzhong'
 }
@@ -596,6 +603,11 @@ function createRun(strategy, source, filePath, userId, extras = {}) {
   let skipped = 0
   for (const book of parsed) {
     const store = book.store || (key === 'fanqie' ? '番茄常读' : '点众')
+    const storeSide = storeSource(book.store)
+    if (storeSide && storeSide !== key) {
+      skipped += 1
+      continue
+    }
     if (!book.isNew || tooFewMaterials(book)) {
       skipped += 1
       continue
@@ -681,10 +693,17 @@ function intakeSheet(input, userId) {
     return { error: `表格读不了：${e.message || e}` }
   }
   if (!parsed.length) return { error: '表格里没有读到书籍' }
-  const strategy =
-    (input && input.strategyId && getStrategyRow(input.strategyId)) ||
-    database().prepare('SELECT * FROM novel_auto_strategies ORDER BY id LIMIT 1').get()
-  if (!strategy) return { error: '还没有策略，请先到策略页保存' }
+  let strategy = null
+  if (input && input.strategyId) {
+    strategy = mapStrategy(getStrategyRow(input.strategyId))
+    if (!strategy) return { error: '策略不存在' }
+    if (strategy.source && strategy.source !== source) {
+      return { error: `这条策略是${strategy.copyright}的，不能接${copyrightOf(source)}的书` }
+    }
+  } else {
+    strategy = activeStrategy(source)
+  }
+  if (!strategy) return { error: `${copyrightOf(source)}还没有打开的执行策略` }
   const day = novelImport.todayLocal()
   const dir = path.join(SHEET_DIR, source, day)
   fs.mkdirSync(dir, { recursive: true })
@@ -692,7 +711,7 @@ function intakeSheet(input, userId) {
   const filename = `${stamp}_${safeFilename(input.filename)}`
   const filePath = path.join(dir, filename)
   fs.writeFileSync(filePath, buffer)
-  const run = createRun(mapStrategy(strategy), source, filePath, userId, { filename: input.filename || filename, books: parsed })
+  const run = createRun(strategy, source, filePath, userId, { filename: input.filename || filename, books: parsed })
   if (!run.error) {
     database()
       .prepare(
@@ -737,7 +756,11 @@ function scanSide(strategyRow, source, userId, forceFile) {
 function checkStrategy(id, userId, source) {
   const row = getStrategyRow(id)
   if (!row) return { error: '策略不存在' }
-  const sides = source ? [sourceOf(source)] : ['dianzhong', 'fanqie']
+  const owned = strategySource(row)
+  if (source && owned && sourceOf(source) !== owned) {
+    return { error: `这条策略是${copyrightOf(owned)}的，不能接${copyrightOf(source)}的书` }
+  }
+  const sides = source ? [sourceOf(source)] : owned ? [owned] : ['dianzhong', 'fanqie']
   const runs = []
   const messages = []
   for (const side of sides) {
@@ -897,7 +920,7 @@ function listBooks(query) {
      LEFT JOIN novel_auto_uploaders u ON u.id = b.uploader_id
      LEFT JOIN oceanengine_launch_tasks t ON t.id = b.launch_task_id
      WHERE ${where}${sourceSql}
-     ORDER BY b.id ${order} LIMIT ? OFFSET ?`,
+     ORDER BY b.created_at ${order}, b.id ${order} LIMIT ? OFFSET ?`,
   ).all(...args, pageSize, (page - 1) * pageSize).map((row) => {
     const book = mapBook(row)
     book.runStatus = row.run_status || ''
@@ -975,7 +998,8 @@ function addPendingBooks(input, userId) {
   const source = sourceOf(input && input.source)
   const raw = Array.isArray(input && input.books) ? input.books : []
   if (!raw.length) return { error: '没有要加入的书' }
-  const strategy = database().prepare('SELECT id FROM novel_auto_strategies ORDER BY enabled DESC, id LIMIT 1').get()
+  const strategy = activeStrategy(source)
+  if (!strategy) return { error: `${copyrightOf(source)}还没有打开的执行策略` }
   const d = database()
   const added = []
   const skipped = []
@@ -998,6 +1022,15 @@ function addPendingBooks(input, userId) {
         continue
       }
       seen.add(book.externalBookId)
+      const storeSide = storeSource(book.store)
+      if (storeSide && storeSide !== source) {
+        skipped.push({
+          bookName: book.bookName,
+          externalBookId: book.externalBookId,
+          reason: `书城是${copyrightOf(storeSide)}，不能进${copyrightOf(source)}`,
+        })
+        continue
+      }
       if (tooFewMaterials(book)) {
         skipped.push({ bookName: book.bookName, externalBookId: book.externalBookId, reason: '素材不到 5 条' })
         continue

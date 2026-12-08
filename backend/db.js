@@ -29,6 +29,11 @@ function rewriteClockSql(sql) {
   // 中国没有夏令时，统一写成 UTC+8，和线上 Linux 的北京时间一致。
   return sql
     .replace(/datetime\(\s*'now'\s*(?:,\s*'localtime'\s*)?\)/g, "datetime('now', '+8 hours')")
+    .replace(/datetime\(\s*'now'\s*,\s*([^)]+)\)/g, (full, rest) => {
+      const body = String(rest || '').trim()
+      if (body === '+8 hours' || body.startsWith('+8 hours,') || body.startsWith("'+8 hours'")) return full
+      return `datetime('now', '+8 hours', ${body})`
+    })
     .replace(/date\(\s*'now'\s*(?:,\s*'localtime'\s*)?\)/g, "date('now', '+8 hours')")
     .replace(/datetime\(\s*([A-Za-z_][\w.]*)\s*,\s*'localtime'\s*\)/g, '$1')
 }
@@ -59,6 +64,40 @@ const CLOCK_COLUMNS = new Set([
   'summary_updated_at',
 ])
 
+let shiftedAllClocksThisBoot = false
+
+function shiftNaiveUtcClock(dbi, key, tables) {
+  try {
+    if (dbi.prepare('SELECT 1 FROM app_settings WHERE key = ?').get(key)) return
+    if (shiftedAllClocksThisBoot) {
+      dbi.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, '1', datetime('now'))`).run(key)
+      return
+    }
+    dbi.transaction(() => {
+      for (const [name, cols] of tables) {
+        if (!dbi.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name)) continue
+        const table = quoteSqlIdent(name)
+        if (!table) continue
+        for (const col of cols) {
+          const ident = quoteSqlIdent(col)
+          if (!ident) continue
+          dbi
+            .prepare(
+              `UPDATE ${table}
+               SET ${ident} = datetime(${ident}, '+8 hours')
+               WHERE ${ident} GLOB '????-??-?? ??:??:??'
+                 AND datetime(${ident}) <= datetime('now', '+2 hours')`,
+            )
+            .run()
+        }
+      }
+      dbi.prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, '1', datetime('now'))`).run(key)
+    })()
+  } catch (e) {
+    console.error('[db] shift clock', key, e.message)
+  }
+}
+
 function shiftStoredUtcToBeijing(dbi) {
   const key = 'time.beijing_wall_v1'
   try {
@@ -84,6 +123,7 @@ function shiftStoredUtcToBeijing(dbi) {
       dbi
         .prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, '1', datetime('now'))`)
         .run(key)
+      shiftedAllClocksThisBoot = true
     })()
   } catch (e) {
     console.error('[db] shift utc to beijing', e.message)
@@ -1970,6 +2010,12 @@ function initDb() {
   /* 菜单等种子数据写入后再跑一次补丁，保证新库也能挂上视频相关菜单 */
   applySchemaPatches(dbInstance)
   shiftStoredUtcToBeijing(dbInstance)
+  shiftNaiveUtcClock(dbInstance, 'time.novel_auto_beijing_v1', [
+    ['novel_auto_books', ['created_at', 'updated_at']],
+    ['novel_auto_runs', ['created_at', 'updated_at', 'finished_at']],
+    ['novel_auto_strategies', ['created_at', 'updated_at', 'next_check_at', 'last_check_at']],
+    ['novel_auto_uploaders', ['created_at', 'updated_at']],
+  ])
   installBeijingClock(dbInstance)
 
   return dbInstance

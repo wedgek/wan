@@ -20,6 +20,7 @@ const materials = require('../services/oceanengineMaterial')
 const launch = require('../services/oceanengineLaunch')
 const titles = require('../services/oceanengineTitles')
 const bids = require('../services/oceanengineBids')
+const cleanup = require('../services/oceanengineCleanup')
 
 const siteUpload = multer({
   storage: multer.memoryStorage(),
@@ -1259,6 +1260,112 @@ router.get('/launch/tasks/:id', requireAuth, requireOceanProducts, (req, res) =>
   } catch (e) {
     console.error('[oceanengine] launch task', e.message)
     res.json(fail(500, '读取投放结果失败'))
+  }
+})
+
+router.get('/cleanup/strategies', requireAuth, requireOceanProducts, (req, res) => {
+  try {
+    res.json(ok(cleanup.listStrategies()))
+  } catch (e) {
+    console.error('[oceanengine] cleanup strategies', e.message)
+    res.json(fail(500, '读取清理策略失败'))
+  }
+})
+
+router.post('/cleanup/strategies', requireAuth, requireOceanProducts, (req, res) => {
+  try {
+    const result = cleanup.saveStrategy(null, req.body || {})
+    if (result.error) return res.json(fail(400, result.error))
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[oceanengine] cleanup strategy create', e.message)
+    res.json(fail(500, '新建清理策略失败'))
+  }
+})
+
+router.put('/cleanup/strategies/:id', requireAuth, requireOceanProducts, (req, res) => {
+  try {
+    const result = cleanup.saveStrategy(req.params.id, req.body || {})
+    if (result.error) return res.json(fail(400, result.error))
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[oceanengine] cleanup strategy update', e.message)
+    res.json(fail(500, '保存清理策略失败'))
+  }
+})
+
+router.delete('/cleanup/strategies/:id', requireAuth, requireOceanProducts, (req, res) => {
+  try {
+    const result = cleanup.removeStrategy(req.params.id)
+    if (result.error) return res.json(fail(400, result.error))
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[oceanengine] cleanup strategy delete', e.message)
+    res.json(fail(500, '删除清理策略失败'))
+  }
+})
+
+router.post('/cleanup/strategies/:id/run', requireAuth, requireOceanProducts, async (req, res) => {
+  try {
+    const result = await cleanup.runStrategy(req.params.id, req.userId)
+    if (result.error) return res.json(fail(400, result.error))
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[oceanengine] cleanup run', e.message)
+    res.json(fail(500, '开始扫描失败'))
+  }
+})
+
+router.get('/cleanup/tasks', requireAuth, requireOceanProducts, (req, res) => {
+  try {
+    res.json(ok(cleanup.listTasks()))
+  } catch (e) {
+    console.error('[oceanengine] cleanup tasks', e.message)
+    res.json(fail(500, '读取清理任务失败'))
+  }
+})
+
+router.get('/cleanup/tasks/:id', requireAuth, requireOceanProducts, (req, res) => {
+  try {
+    const task = cleanup.taskById(req.params.id)
+    if (!task) return res.json(fail(404, '没有这个任务'))
+    res.json(ok(task))
+  } catch (e) {
+    console.error('[oceanengine] cleanup task', e.message)
+    res.json(fail(500, '读取清理任务失败'))
+  }
+})
+
+router.get('/cleanup/tasks/:id/items', requireAuth, requireOceanProducts, (req, res) => {
+  try {
+    const result = cleanup.listItems(req.params.id, req.query)
+    if (result.error) return res.json(fail(404, result.error))
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[oceanengine] cleanup items', e.message)
+    res.json(fail(500, '读取候选项目失败'))
+  }
+})
+
+router.post('/cleanup/tasks/:id/stop', requireAuth, requireOceanProducts, (req, res) => {
+  try {
+    const result = cleanup.stopTask(req.params.id)
+    if (result.error) return res.json(fail(400, result.error))
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[oceanengine] cleanup stop', e.message)
+    res.json(fail(500, '停止失败'))
+  }
+})
+
+router.post('/cleanup/tasks/:id/delete', requireAuth, requireOceanProducts, (req, res) => {
+  try {
+    const result = cleanup.startDelete(req.params.id, req.body || {})
+    if (result.error) return res.json(fail(400, result.error))
+    res.json(ok(result))
+  } catch (e) {
+    console.error('[oceanengine] cleanup delete', e.message)
+    res.json(fail(500, '删除项目失败'))
   }
 })
 

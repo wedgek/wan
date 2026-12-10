@@ -32,6 +32,7 @@ export const routeComponents = {
   novelPromoLinks: () => import("@/views/novel/promo-links/index.vue"),
   novelOceanAccounts: () => import("@/views/novel/ocean-accounts/index.vue"),
   novelOceanLaunch: () => import("@/views/novel/ocean-launch/index.vue"),
+  novelOceanCleanup: () => import("@/views/novel/ocean-cleanup/index.vue"),
   novelOceanStrategies: () => import("@/views/novel/ocean-strategies/index.vue"),
   novelPromoTemplates: () => import("@/views/novel/promo-templates/index.vue"),
   novelRechargeTemplates: () => import("@/views/novel/recharge-templates/index.vue"),
@@ -323,6 +324,17 @@ export const staticRoutes = [
     },
   },
   {
+    path: "/novel/ocean-cleanup",
+    name: "menuNovelOceanCleanup",
+    component: () => import("@/views/novel/ocean-cleanup/index.vue"),
+    meta: {
+      requiresAuth: true,
+      showNavbar: true,
+      showSidebar: true,
+      title: "项目清理",
+    },
+  },
+  {
     path: "/novel/ocean-strategies",
     name: "menuNovelOceanStrategies",
     component: () => import("@/views/novel/ocean-strategies/index.vue"),
@@ -460,6 +472,7 @@ export const staticMenuRoutePaths = new Set([
   "/novel/ocean-bids",
   "/novel/ocean-products",
   "/novel/ocean-launch",
+  "/novel/ocean-cleanup",
   "/novel/ocean-strategies",
   "/novel/ocean-upload",
   "/novel/promo-links",

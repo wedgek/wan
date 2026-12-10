@@ -291,6 +291,52 @@ function applySchemaPatches(dbi) {
         created_at TEXT DEFAULT (datetime('now')),
         updated_at TEXT
       );
+      CREATE TABLE IF NOT EXISTS oceanengine_cleanup_strategies (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL DEFAULT '',
+        config TEXT NOT NULL DEFAULT '{}',
+        created_at TEXT DEFAULT (datetime('now')),
+        updated_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS oceanengine_cleanup_tasks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        strategy_id INTEGER NOT NULL DEFAULT 0,
+        strategy_name TEXT NOT NULL DEFAULT '',
+        user_id INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT '',
+        snapshot TEXT NOT NULL DEFAULT '',
+        account_total INTEGER NOT NULL DEFAULT 0,
+        account_done INTEGER NOT NULL DEFAULT 0,
+        scanned INTEGER NOT NULL DEFAULT 0,
+        matched INTEGER NOT NULL DEFAULT 0,
+        kept INTEGER NOT NULL DEFAULT 0,
+        unknown INTEGER NOT NULL DEFAULT 0,
+        deleted INTEGER NOT NULL DEFAULT 0,
+        delete_failed INTEGER NOT NULL DEFAULT 0,
+        message TEXT NOT NULL DEFAULT '',
+        created_at TEXT DEFAULT (datetime('now')),
+        updated_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS oceanengine_cleanup_items (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL,
+        advertiser_id TEXT NOT NULL DEFAULT '',
+        account_name TEXT NOT NULL DEFAULT '',
+        project_id TEXT NOT NULL DEFAULT '',
+        project_name TEXT NOT NULL DEFAULT '',
+        tier TEXT NOT NULL DEFAULT '',
+        copyright TEXT NOT NULL DEFAULT '',
+        name_date TEXT NOT NULL DEFAULT '',
+        create_time TEXT NOT NULL DEFAULT '',
+        cost REAL,
+        roi REAL,
+        decision TEXT NOT NULL DEFAULT '',
+        reason TEXT NOT NULL DEFAULT '',
+        delete_status TEXT NOT NULL DEFAULT '',
+        delete_message TEXT NOT NULL DEFAULT ''
+      );
+      CREATE INDEX IF NOT EXISTS idx_ocean_cleanup_items_task ON oceanengine_cleanup_items(task_id, delete_status, id);
+      CREATE INDEX IF NOT EXISTS idx_ocean_cleanup_tasks_status ON oceanengine_cleanup_tasks(status, id);
     `)
     ensureColumn(dbi, 'oceanengine_upload_tasks', 'dismissed', 'INTEGER NOT NULL DEFAULT 0')
     ensureColumn(dbi, 'oceanengine_launch_tasks', 'strategy_name', "TEXT NOT NULL DEFAULT ''")
@@ -973,6 +1019,7 @@ function ensureNovelMenus(dbi) {
     { parentId: launchId, name: '策略模板', path: '/novel/ocean-strategies', component: 'novelOceanStrategies', icon: 'Collection', sort: 2, perm: 'novel:ocean-product:list', visible: 1 },
     { parentId: launchId, name: '推广链接', path: '/novel/promo-links', component: 'novelPromoLinks', icon: 'Link', sort: 3, perm: 'novel:promo:list', visible: 1 },
     { parentId: launchId, name: '批量基建', path: '/novel/ocean-launch', component: 'novelOceanLaunch', icon: 'Files', sort: 4, perm: 'novel:ocean-product:list', visible: 1 },
+    { parentId: launchId, name: '项目清理', path: '/novel/ocean-cleanup', component: 'novelOceanCleanup', icon: 'Delete', sort: 8, perm: 'novel:ocean-product:list', visible: 1 },
     { parentId: launchId, name: '书籍', path: '/novel/books', component: 'novelBooks', icon: 'Notebook', sort: 5, perm: 'novel:books:list', visible: 0 },
     { parentId: launchId, name: '推广模板', path: '/novel/promo-templates', component: 'novelPromoTemplates', icon: 'Ticket', sort: 6, perm: 'novel:promo:list', visible: 0 },
     { parentId: launchId, name: '同步记录', path: '/novel/sync', component: 'novelSync', icon: 'Upload', sort: 7, perm: 'novel:sync:list', visible: 0 },
@@ -994,10 +1041,10 @@ function ensureNovelMenus(dbi) {
   }
   grantGroup(materialId, ['novelDouyinParse', 'novelMaterials', 'novelOceanUpload', 'novelProductImages'])
   grantGroup(configId, ['novelOceanSettings', 'novelOceanAccounts', 'novelRechargeTemplates', 'novelOceanEvents', 'novelOceanMiniApps', 'novelOceanSites', 'novelOceanTitles', 'novelOceanBids'])
-  grantGroup(launchId, ['novelPromoLinks', 'novelOceanProducts', 'novelOceanStrategies', 'novelOceanLaunch', 'novelBooks', 'novelPromoTemplates', 'novelSync'])
+  grantGroup(launchId, ['novelPromoLinks', 'novelOceanProducts', 'novelOceanStrategies', 'novelOceanLaunch', 'novelOceanCleanup', 'novelBooks', 'novelPromoTemplates', 'novelSync'])
   grantGroup(autoId, ['novelAutoIntake', 'novelAutoStrategies', 'novelAutoTasks', 'novelAutoUploaders'])
   const oceanMenus = dbi
-    .prepare(`SELECT id FROM menus WHERE component_name IN ('novelOceanProducts', 'novelOceanStrategies', 'novelOceanLaunch', 'novelOceanUpload', 'novelProductImages', 'novelOceanSettings', 'novelOceanEvents', 'novelOceanMiniApps', 'novelOceanSites', 'novelOceanTitles', 'novelOceanBids')`)
+    .prepare(`SELECT id FROM menus WHERE component_name IN ('novelOceanProducts', 'novelOceanStrategies', 'novelOceanLaunch', 'novelOceanCleanup', 'novelOceanUpload', 'novelProductImages', 'novelOceanSettings', 'novelOceanEvents', 'novelOceanMiniApps', 'novelOceanSites', 'novelOceanTitles', 'novelOceanBids')`)
     .all()
   if (oceanMenus.length) {
     const sources = dbi

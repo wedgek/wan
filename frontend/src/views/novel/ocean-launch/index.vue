@@ -46,7 +46,7 @@
               <section class="step">
                 <header class="step-head"><em>3</em><h3>书和档位</h3></header>
                 <el-select
-                  v-model="bookName"
+                  v-model="selectedBookId"
                   class="full-select"
                   filterable
                   remote
@@ -68,8 +68,8 @@
                   <el-option
                     v-for="item in visibleBooks"
                     :key="item.id"
-                    :label="item.bookName"
-                    :value="item.bookName"
+                    :label="bookOptionLabel(item)"
+                    :value="String(item.id)"
                   >
                     <span class="book-option">
                       <span>{{ item.bookName }}</span>
@@ -443,7 +443,13 @@
     </el-drawer>
 
     <el-dialog v-model="detailVisible" :title="detailTitle" width="1080px" append-to-body class="detail-dialog" align-center>
-      <p v-if="failSummary" class="fail-summary">{{ failSummary }}</p>
+      <div v-if="failGroups.length" class="fail-summary">
+        <p v-for="(item, index) in failGroups" :key="index">
+          <strong>{{ item.count }} 条</strong>
+          <span>{{ item.text }}</span>
+        </p>
+      </div>
+      <p v-else-if="failSummary" class="fail-summary">{{ failSummary }}</p>
       <div class="detail-toolbar">
         <div class="chip-row">
           <button type="button" class="chip" :class="{ on: detailFilter === 'all' }" @click="detailFilter = 'all'">全部 {{ detailItems.length }}</button>
@@ -465,7 +471,7 @@
         :data="visibleDetailItems"
         border
         size="small"
-        max-height="520"
+        :max-height="detailTableMaxHeight"
         row-key="id"
         @selection-change="onDetailSelect"
       >
@@ -514,6 +520,7 @@ const libraries = ref([])
 const launchTiers = ref(DEFAULT_TIERS.slice())
 const strategyId = ref(null)
 const bookName = ref("")
+const selectedBookId = ref("")
 const copyrightFilter = ref(readCopyright())
 const platformId = ref("")
 const selectedTiers = ref([])
@@ -531,6 +538,7 @@ const taskPage = ref(1)
 const taskPageSize = ref(20)
 const taskTotal = ref(0)
 const liveTask = ref(null)
+const viewportHeight = ref(window.innerHeight)
 const detailVisible = ref(false)
 const detailLoading = ref(false)
 const detailItems = ref([])
@@ -628,7 +636,13 @@ const roiText = computed(() => {
   if (currentStrategy.value.goal === "付费") return "不使用"
   return confirm.value.roiGoal || currentStrategy.value.roiGoal || "—"
 })
-const currentBook = computed(() => books.value.find((item) => item.bookName === bookName.value) || null)
+const currentBook = computed(() => books.value.find((item) => String(item.id) === String(selectedBookId.value)) || null)
+function bookOptionLabel(item) {
+  const name = (item && item.bookName) || "未命名"
+  const same = books.value.filter((row) => row.bookName && row.bookName === item.bookName)
+  if (same.length < 2 || !item.externalBookId) return name
+  return `${name} · ${String(item.externalBookId).slice(-9)}`
+}
 const currentLibrary = computed(() => libraries.value.find((item) => item.id === platformId.value) || null)
 const currentLibraryName = computed(() => (currentLibrary.value && currentLibrary.value.name) || "")
 const strategyHint = computed(() => {
@@ -711,23 +725,30 @@ function progressText(row) {
 }
 const detailAdded = computed(() => detailItems.value.filter((row) => row.status === "added").length)
 const detailFailed = computed(() => detailItems.value.filter((row) => row.status === "fail").length)
-const failSummary = computed(() => {
-  const rows = detailItems.value.filter((row) => row.status === "fail")
-  if (!rows.length) {
-    const pending = detailItems.value.length && detailItems.value.every((row) => !row.status || row.status === "pending")
-    if (!pending) return ""
-    const creating = detailItems.value.some((row) => String(row.message || "").includes("正在创建商品"))
-    const status = liveTask.value && liveTask.value.status
-    if (status === "running") return ""
-    if (creating || status === "preparing" || status === "ready") return "正在创建商品。编号齐了才搭计划，所以现在还没有成功或失败。"
-    return "这批在拿到巨量结果前就中断了，所以每条记录都还没有原因。"
-  }
+const failGroups = computed(() => {
   const counts = new Map()
-  for (const row of rows) {
+  for (const row of detailItems.value) {
+    if (row.status !== "fail") continue
     const text = row.reason || row.message || "没有返回原因"
     counts.set(text, (counts.get(text) || 0) + 1)
   }
-  return [...counts.entries()].map(([text, count]) => `${count} 条：${text}`).join("；")
+  return [...counts.entries()]
+    .map(([text, count]) => ({ text, count }))
+    .sort((a, b) => b.count - a.count)
+})
+const failSummary = computed(() => {
+  if (failGroups.value.length) return ""
+  const pending = detailItems.value.length && detailItems.value.every((row) => !row.status || row.status === "pending")
+  if (!pending) return ""
+  const creating = detailItems.value.some((row) => String(row.message || "").includes("正在创建商品"))
+  const status = liveTask.value && liveTask.value.status
+  if (status === "running") return ""
+  if (creating || status === "preparing" || status === "ready") return "正在创建商品。编号齐了才搭计划，所以现在还没有成功或失败。"
+  return "这批在拿到巨量结果前就中断了，所以每条记录都还没有原因。"
+})
+const detailTableMaxHeight = computed(() => {
+  const reserved = failGroups.value.length || failSummary.value ? 360 : 200
+  return Math.max(240, viewportHeight.value - reserved)
 })
 const visibleDetailItems = computed(() => {
   const rows = detailItems.value
@@ -1123,9 +1144,10 @@ function setCopyright(value) {
   pickStrategyForCopyright()
   excludedSubjects.value = defaultExcludedSubjects()
   loadedBookKey = ""
-  const keepName = bookName.value
+  const keepId = selectedBookId.value
   fetchBooks("").then(() => {
-    if (keepName && !books.value.some((item) => item.bookName === keepName)) {
+    if (keepId && !books.value.some((item) => String(item.id) === String(keepId))) {
+      selectedBookId.value = ""
       bookName.value = ""
       pickedVideoIds.value = []
       pickedAdvertiserIds.value = []
@@ -1134,8 +1156,8 @@ function setCopyright(value) {
       markDirty()
       return
     }
-    if (keepName) {
-      onBookChange(keepName)
+    if (keepId) {
+      onBookChange(keepId)
       return
     }
     resetSuggestedAccounts()
@@ -1158,11 +1180,11 @@ function toggleTier(tier) {
   resetSuggestedAccounts()
   markDirty()
 }
-function onBookChange(name) {
+function onBookChange(id) {
   if (restoringTask) return
-  bookName.value = name || ""
+  const row = books.value.find((item) => String(item.id) === String(id || ""))
+  bookName.value = row ? row.bookName || "" : ""
   pickedVideoIds.value = []
-  const row = books.value.find((item) => item.bookName === bookName.value)
   const tiers = row && row.tiers && row.tiers.length ? row.tiers.slice() : []
   selectedTiers.value = tiers.filter((tier) => accounts.value.some((item) => {
     if (copyrightFilter.value && item.copyrightOwner !== copyrightFilter.value) return false
@@ -1206,8 +1228,8 @@ async function loadOptions() {
 }
 function mergeBookOptions(rows) {
   const list = Array.isArray(rows) ? rows : []
-  const current = books.value.find((item) => item.bookName === bookName.value)
-  if (current && !list.some((item) => item.bookName === current.bookName)) return [current, ...list]
+  const current = books.value.find((item) => String(item.id) === String(selectedBookId.value))
+  if (current && !list.some((item) => String(item.id) === String(current.id))) return [current, ...list]
   return list
 }
 async function fetchBooks(keyword) {
@@ -1246,9 +1268,12 @@ function onBookSelectVisible(open) {
   if (open && !books.value.length && copyrightFilter.value) fetchBooks("")
 }
 function payload() {
+  const book = currentBook.value
   const data = {
     strategyId: strategyId.value,
     bookName: bookName.value,
+    externalBookId: (book && book.externalBookId) || "",
+    localBookId: Number(book && book.id) || 0,
     tiers: selectedTiers.value.slice(),
     copyrightOwner: copyrightFilter.value || "",
     platformId: platformId.value || "",
@@ -1418,12 +1443,22 @@ async function reuseTask(row) {
   else missing.push("策略模板")
   if (draft.copyright) copyrightFilter.value = draft.copyright
   loadedBookKey = ""
-  await fetchBooks(draft.bookName || "")
-  if (draft.bookName && !books.value.some((item) => item.bookName === draft.bookName)) {
-    books.value = [{ id: `draft-${row.id}`, bookName: draft.bookName, externalBookId: "", tiers: draft.tiers || [] }, ...books.value]
+  await fetchBooks(draft.externalBookId || draft.bookName || "")
+  const named = books.value.filter((item) => item.bookName === draft.bookName)
+  let picked = null
+  if (draft.externalBookId) picked = books.value.find((item) => item.externalBookId === draft.externalBookId) || null
+  if (!picked && draft.localBookId) picked = books.value.find((item) => String(item.id) === String(draft.localBookId)) || null
+  if (!picked && named.length === 1) picked = named[0]
+  if (!picked && draft.bookName) {
+    picked = { id: `draft-${row.id}`, bookName: draft.bookName, externalBookId: draft.externalBookId || "", tiers: draft.tiers || [] }
+    books.value = [picked, ...books.value]
     missing.push("这本书已不在当前书单，已按原书名填上")
+  } else if (!picked && named.length > 1) {
+    picked = named[0]
+    missing.push("有多本同名书，已先填第一本，请再确认书籍 ID")
   }
-  bookName.value = draft.bookName || ""
+  selectedBookId.value = picked ? String(picked.id) : ""
+  bookName.value = picked ? picked.bookName || "" : draft.bookName || ""
   selectedTiers.value = Array.isArray(draft.tiers) ? draft.tiers.slice() : []
   if (draft.platformId) {
     platformId.value = String(draft.platformId)
@@ -1625,7 +1660,12 @@ watch(tab, (value) => {
   }
 })
 
+function syncViewportHeight() {
+  viewportHeight.value = window.innerHeight
+}
+
 onMounted(() => {
+  window.addEventListener("resize", syncViewportHeight)
   loadOptions()
   document.addEventListener("visibilitychange", onPageVisibility)
   const taskId = Number(route.query.task) || 0
@@ -1637,6 +1677,7 @@ onMounted(() => {
   }
 })
 onBeforeUnmount(() => {
+  window.removeEventListener("resize", syncViewportHeight)
   stopPoll()
   document.removeEventListener("visibilitychange", onPageVisibility)
   clearTimeout(previewTimer)
@@ -2533,12 +2574,39 @@ onBeforeUnmount(() => {
 
 .fail-summary {
   margin: 0 0 12px;
-  padding: 10px 12px;
+  padding: 8px 12px;
+  max-height: 144px;
+  overflow: auto;
+  overscroll-behavior: contain;
   border-radius: 8px;
   background: var(--el-color-danger-light-9);
   color: var(--el-color-danger);
   font-size: 13px;
   line-height: 1.5;
+}
+
+.fail-summary p {
+  display: flex;
+  gap: 8px;
+  margin: 0;
+}
+
+.fail-summary p + p {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--el-color-danger-light-7);
+}
+
+.fail-summary strong {
+  flex: none;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+.fail-summary span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .detail-toolbar {
@@ -2575,6 +2643,23 @@ onBeforeUnmount(() => {
 </style>
 
 <style lang="scss">
+.el-dialog.detail-dialog {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 48px);
+  overflow: hidden;
+}
+
+.el-dialog.detail-dialog .el-dialog__header {
+  flex: none;
+}
+
+.el-dialog.detail-dialog .el-dialog__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
 .title-tip {
   max-width: 360px;
   max-height: 280px;

@@ -198,7 +198,12 @@
     </el-dialog>
 
     <el-dialog v-model="detailVisible" :title="detailTitle" width="1080px" align-center append-to-body class="detail-dialog" @closed="closeLaunch">
-      <p v-if="failSummary" class="fail-summary">{{ failSummary }}</p>
+      <div v-if="failGroups.length" class="fail-summary">
+        <p v-for="(item, index) in failGroups" :key="index">
+          <strong>{{ item.count }} 条</strong>
+          <span>{{ item.text }}</span>
+        </p>
+      </div>
       <div class="detail-toolbar">
         <div class="chip-row">
           <button type="button" class="chip" :class="{ on: detailFilter === 'all' }" @click="detailFilter = 'all'">全部 {{ detailItems.length }}</button>
@@ -219,7 +224,7 @@
         :data="visibleDetailItems"
         border
         size="small"
-        max-height="520"
+        :max-height="detailTableMaxHeight"
         row-key="id"
         @selection-change="onDetailSelect"
       >
@@ -289,6 +294,7 @@ const sheetRows = ref([])
 const picked = ref([])
 const parseNote = ref("")
 const pickTable = ref(null)
+const viewportHeight = ref(window.innerHeight)
 const detailVisible = ref(false)
 const detailLoading = ref(false)
 const detailItems = ref([])
@@ -796,15 +802,20 @@ async function retryBook(row) {
 
 const detailAdded = computed(() => detailItems.value.filter((row) => row.status === "added").length)
 const detailFailed = computed(() => detailItems.value.filter((row) => row.status === "fail").length)
-const failSummary = computed(() => {
-  const rows = detailItems.value.filter((row) => row.status === "fail")
-  if (!rows.length) return ""
+const failGroups = computed(() => {
   const counts = new Map()
-  for (const row of rows) {
+  for (const row of detailItems.value) {
+    if (row.status !== "fail") continue
     const text = row.reason || row.message || "没有返回原因"
     counts.set(text, (counts.get(text) || 0) + 1)
   }
-  return [...counts.entries()].map(([text, count]) => `${count} 条：${text}`).join("；")
+  return [...counts.entries()]
+    .map(([text, count]) => ({ text, count }))
+    .sort((a, b) => b.count - a.count)
+})
+const detailTableMaxHeight = computed(() => {
+  const reserved = failGroups.value.length ? 360 : 200
+  return Math.max(240, viewportHeight.value - reserved)
 })
 const visibleDetailItems = computed(() => {
   const rows = detailItems.value
@@ -940,12 +951,18 @@ watch(source, () => {
   if (pullVisible.value && file.value) loadSheet()
 })
 
+function syncViewportHeight() {
+  viewportHeight.value = window.innerHeight
+}
+
 onMounted(async () => {
+  window.addEventListener("resize", syncViewportHeight)
   await Promise.all([loadOptions(), loadBooks()])
   timer = window.setInterval(() => loadBooks(true), 5000)
 })
 
 onUnmounted(() => {
+  window.removeEventListener("resize", syncViewportHeight)
   if (timer) window.clearInterval(timer)
   stopDetailPoll()
 })
@@ -1152,12 +1169,35 @@ onUnmounted(() => {
 }
 .fail-summary {
   margin: 0 0 12px;
-  padding: 10px 12px;
+  padding: 8px 12px;
+  max-height: 144px;
+  overflow: auto;
+  overscroll-behavior: contain;
   border-radius: 8px;
   background: var(--el-color-danger-light-9);
   color: var(--el-color-danger);
   font-size: 13px;
   line-height: 1.5;
+}
+.fail-summary p {
+  display: flex;
+  gap: 8px;
+  margin: 0;
+}
+.fail-summary p + p {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--el-color-danger-light-7);
+}
+.fail-summary strong {
+  flex: none;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.fail-summary span {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .detail-toolbar {
   display: flex;
@@ -1226,5 +1266,24 @@ onUnmounted(() => {
 .dialog-empty {
   padding: 36px 0 12px;
   text-align: center;
+}
+</style>
+
+<style lang="scss">
+.el-dialog.detail-dialog {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 48px);
+  overflow: hidden;
+}
+
+.el-dialog.detail-dialog .el-dialog__header {
+  flex: none;
+}
+
+.el-dialog.detail-dialog .el-dialog__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
 }
 </style>

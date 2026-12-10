@@ -176,7 +176,7 @@
                     用{{ activeCopyright ? activeCopyright + "的" : "" }}投放户「{{ awemeAccountName || "—" }}」查授权。
                     <el-button type="primary" link :loading="awemesLoading" @click="loadAwemes">重新拉取</el-button>
                   </p>
-                  <p v-else-if="field.widget === 'namePattern'" class="hint">搭建时替换花括号。版权方用这次选的版权，选番茄就是番茄。示例：{{ namePreview }}</p>
+                  <p v-else-if="field.widget === 'namePattern'" class="hint">搭建时替换花括号。版权方用这次选的版权，选番茄就是番茄。书籍 ID 后 9 位自动加在末尾。示例：{{ namePreview }}</p>
                   <div v-else-if="field.widget === 'bidStrategy' && bidStrategyTiers.length" class="bid-map">
                     <p class="hint">模板对应出价</p>
                     <div>
@@ -292,11 +292,11 @@ function fieldVisible(field) {
 const namePreview = computed(() => {
   const today = new Date()
   const date = `${today.getMonth() + 1}.${today.getDate()}`
-  return String(form.value.namePattern || "{档位}{版权方}-{书名}-{日期}")
+  return String(form.value.namePattern || "{档位}{版权方}-{日期}-{书名}")
     .replaceAll("{日期}", date)
     .replaceAll("{版权方}", form.value.copyrightOwner || "版权方")
     .replaceAll("{书名}", "书名")
-    .replaceAll("{档位}", "9.9")
+    .replaceAll("{档位}", "9.9") + "-123456789"
 })
 
 function selectInput(event) {

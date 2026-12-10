@@ -1870,6 +1870,8 @@ async function doVideos(book, strategy) {
     plan = await launch.preview({
       strategyId,
       bookName: book.book_name,
+      externalBookId: book.external_book_id,
+      localBookId: book.local_book_id || 0,
       copyrightOwner: copyrightOf(book.source),
     })
   } catch (e) {
@@ -1944,6 +1946,8 @@ async function doLaunch(book, run, strategy) {
     plan = await launch.preview({
       strategyId,
       bookName: book.book_name,
+      externalBookId: book.external_book_id,
+      localBookId: book.local_book_id || 0,
       copyrightOwner: copyrightOf(book.source),
       platformId,
     })
@@ -1958,6 +1962,8 @@ async function doLaunch(book, run, strategy) {
   const submitInput = {
     strategyId,
     bookName: book.book_name,
+    externalBookId: book.external_book_id,
+    localBookId: book.local_book_id || 0,
     copyrightOwner: copyrightOf(book.source),
     platformId,
     productMode: 'fresh',

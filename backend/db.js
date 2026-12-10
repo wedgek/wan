@@ -976,8 +976,8 @@ function ensureNovelMenus(dbi) {
     { parentId: launchId, name: '书籍', path: '/novel/books', component: 'novelBooks', icon: 'Notebook', sort: 5, perm: 'novel:books:list', visible: 0 },
     { parentId: launchId, name: '推广模板', path: '/novel/promo-templates', component: 'novelPromoTemplates', icon: 'Ticket', sort: 6, perm: 'novel:promo:list', visible: 0 },
     { parentId: launchId, name: '同步记录', path: '/novel/sync', component: 'novelSync', icon: 'Upload', sort: 7, perm: 'novel:sync:list', visible: 0 },
-    { parentId: autoId, name: '上传器', path: '/novel/auto-uploaders', component: 'novelAutoUploaders', icon: 'Monitor', sort: 1, perm: 'novel:ocean-product:list', visible: 1 },
-    { parentId: autoId, name: '策略', path: '/novel/auto-strategies', component: 'novelAutoStrategies', icon: 'Collection', sort: 2, perm: 'novel:ocean-product:list', visible: 1 },
+    { parentId: autoId, name: '策略', path: '/novel/auto-strategies', component: 'novelAutoStrategies', icon: 'Collection', sort: 1, perm: 'novel:ocean-product:list', visible: 1 },
+    { parentId: autoId, name: '上传器', path: '/novel/auto-uploaders', component: 'novelAutoUploaders', icon: 'Monitor', sort: 2, perm: 'novel:ocean-product:list', visible: 1 },
     { parentId: autoId, name: '任务', path: '/novel/auto-tasks', component: 'novelAutoTasks', icon: 'List', sort: 3, perm: 'novel:ocean-product:list', visible: 1 },
     { parentId: autoId, name: '拉书', path: '/novel/auto-tasks', component: 'novelAutoIntake', icon: 'Download', sort: 4, perm: 'novel:ocean-product:list', visible: 0 },
   ]

@@ -72,11 +72,12 @@ const DEFAULT_SELLING_POINTS = [
   '高分人气好书推荐',
   '高评分热门好文推荐',
 ]
-const DEFAULT_NAME_PATTERN = '{档位}{版权方}-{书名}-{日期}'
+const DEFAULT_NAME_PATTERN = '{档位}{版权方}-{日期}-{书名}'
 const LEGACY_NAME_PATTERNS = new Set([
   '{日期}{版权方}-{书名}-{档位}',
   '{日期}{版权方}-{书名}-{档位}公共',
   '{档位}{版权方}-{书名}',
+  '{档位}{版权方}-{书名}-{日期}',
 ])
 const NAME_PATTERN_TOKENS = ['{档位}', '{版权方}', '{书名}', '{日期}']
 const ACCOUNT_CONCURRENCY = 12
@@ -395,22 +396,33 @@ function resolveNamePattern(source, fallback = DEFAULT_NAME_PATTERN) {
   return fallback
 }
 
-function projectName({ account, bookName, pattern, copyrightOwner }) {
+function bookIdMark(bookId) {
+  const id = String(bookId || '').trim()
+  if (!id) return ''
+  return id.slice(-9)
+}
+
+function projectName({ account, bookName, pattern, copyrightOwner, bookId }) {
   const date = formatLaunchDate()
   const copyright = String(copyrightOwner || (account && account.copyrightOwner) || '').trim()
   const tier = String((account && account.tier) || '')
   const book = String(bookName || '')
+  const mark = bookIdMark(bookId)
+  const tail = mark ? `-${mark}` : ''
   const raw = resolveNamePattern({ namePattern: pattern }, DEFAULT_NAME_PATTERN)
   const filled = raw
     .replace(/\{日期\}/g, date)
     .replace(/\{版权方\}/g, copyright)
     .replace(/\{档位\}/g, tier)
-  if (!filled.includes('{书名}')) return filled.slice(0, 50)
+  if (!filled.includes('{书名}')) {
+    const base = filled.slice(0, Math.max(1, 50 - tail.length))
+    return `${base}${tail}`.slice(0, 50)
+  }
   const parts = filled.split('{书名}')
-  const extra = parts.join('').length
+  const extra = parts.join('').length + tail.length
   const room = Math.max(1, 50 - extra)
   const clipped = book.length > room ? book.slice(0, room) : book
-  return parts.join(clipped).slice(0, 50)
+  return `${parts.join(clipped)}${tail}`.slice(0, 50)
 }
 
 function parseBooks(raw) {
@@ -989,16 +1001,31 @@ function searchBooks(keyword, copyright) {
   return rows
 }
 
-function loadPromosByBook(bookName, allow) {
+function loadPromosByBook(bookName, allow, identity) {
   const name = String(bookName || '').trim()
-  if (!name) return []
+  const localBookId = Number(identity && identity.localBookId) || 0
+  const externalBookId = String((identity && identity.externalBookId) || '').trim()
+  const where = [`p.status != 'inactive'`]
+  const args = []
+  if (localBookId) {
+    where.push('b.id = ?')
+    args.push(localBookId)
+  } else if (externalBookId) {
+    where.push('b.external_book_id = ?')
+    args.push(externalBookId)
+  } else if (name) {
+    where.push('b.name = ?')
+    args.push(name)
+  } else {
+    return []
+  }
   return database()
     .prepare(
       `${PROMO_SELECT}
-       WHERE p.status != 'inactive' AND b.name = ?
+       WHERE ${where.join(' AND ')}
        ORDER BY p.id DESC`,
     )
-    .all(name)
+    .all(...args)
     .map((row) => mapPromo(row, allow))
 }
 
@@ -1281,9 +1308,13 @@ function buildPreview({ bookName, promos, accounts, accountTotal, selectedTiers,
   const library = (extra.libraries || loadLibraries()).find((item) => item.id === extra.platformId) || null
   if (!library) bookWarn('还没选商品库，确认后才会按编号创建商品')
 
+  const externalBookId = String(extra.externalBookId || '').trim()
+  const localBookId = Number(extra.localBookId) || 0
   const book = {
     name: bookName,
     bookName,
+    externalBookId,
+    localBookId,
     status: bookStatus,
     messages: bookMessages,
     product: null,
@@ -1334,6 +1365,7 @@ function buildPreview({ bookName, promos, accounts, accountTotal, selectedTiers,
       ? projectName({
           account: sampleAccount,
           bookName,
+          bookId: externalBookId,
           pattern: template.namePattern,
           copyrightOwner: extra.copyrightOwner || sampleAccount.copyrightOwner,
         })
@@ -1534,6 +1566,8 @@ function taskDraft(id) {
   const seenTiers = new Set()
   const seenVideos = new Set()
   let bookName = String(snapshot.bookName || '').trim()
+  let externalBookId = String(snapshot.externalBookId || '').trim()
+  let localBookId = Number(snapshot.localBookId) || 0
   let platformName = ''
   for (const row of rows) {
     const payload = parsePayload(row.payload)
@@ -1549,6 +1583,8 @@ function taskDraft(id) {
     }
     const book = payload.book || {}
     if (!bookName) bookName = String(book.bookName || '').trim()
+    if (!externalBookId) externalBookId = String(book.externalBookId || '').trim()
+    if (!localBookId) localBookId = Number(book.localBookId) || 0
     if (!platformName && book.product && book.product.platformName) platformName = book.product.platformName
     for (const material of book.materials || []) {
       const videoId = idText(material && material.videoId)
@@ -1570,6 +1606,8 @@ function taskDraft(id) {
     strategyId: Number(snapshot.strategyId) || Number(template.strategyId) || 0,
     strategyName: task.strategy_name || template.name || '',
     bookName,
+    externalBookId,
+    localBookId,
     copyright,
     tiers,
     advertiserIds,
@@ -1869,11 +1907,13 @@ async function preview(input) {
   const strategy = getStrategy(Number(input && input.strategyId))
   const template = strategy || { ...defaultTemplate(), name: '' }
   const bookName = String((input && input.bookName) || '').trim()
+  const externalBookId = String((input && input.externalBookId) || '').trim()
+  const localBookId = Number(input && input.localBookId) || 0
   if (!bookName) return { error: '请选择要投的书' }
   const copyright = normalizeCopyright((input && input.copyrightOwner) || '')
   const bidPlan = bids.resolve(template.bidStrategyId)
   const tierAllow = bids.tierKeys(bidPlan)
-  const allPromos = loadPromosByBook(bookName, tierAllow).filter((item) => !copyright || item.copyright === copyright)
+  const allPromos = loadPromosByBook(bookName, tierAllow, { localBookId, externalBookId }).filter((item) => !copyright || item.copyright === copyright)
   if (!allPromos.length) {
     return { error: copyright ? `没有《${bookName}》在「${copyright}」的推广链接` : `没有《${bookName}》的推广链接` }
   }
@@ -1932,6 +1972,8 @@ async function preview(input) {
       libraries,
       strategyId: strategy ? strategy.id : 0,
       copyrightOwner: copyright,
+      externalBookId,
+      localBookId,
     },
   })
 }
@@ -3046,6 +3088,8 @@ function launchBook(book) {
   return {
     name: book && book.name,
     bookName: (book && (book.bookName || book.name)) || '',
+    externalBookId: (book && book.externalBookId) || '',
+    localBookId: Number(book && book.localBookId) || 0,
     promo: (book && book.promo) || null,
     product: (book && book.product) || null,
     materials,
@@ -3277,6 +3321,7 @@ async function executePending(taskId, template, token) {
           name: projectName({
             account,
             bookName: book.bookName || book.name,
+            bookId: book.externalBookId,
             pattern: template.namePattern,
           }),
           videos: oceanVideos(videos),
@@ -3858,6 +3903,8 @@ async function submit(input, userId) {
     template,
     strategyId: strategy.id,
     bookName: plan.bookName,
+    externalBookId: String((plan.books[0] && plan.books[0].externalBookId) || (input && input.externalBookId) || '').trim(),
+    localBookId: Number((plan.books[0] && plan.books[0].localBookId) || (input && input.localBookId)) || 0,
     copyrightOwner: plan.copyrightOwner || (input && input.copyrightOwner) || '',
     platformId,
     titleLibraryId: plan.titleLibraryId || 0,

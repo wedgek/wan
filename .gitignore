@@ -46,3 +46,14 @@ dist-ssr
 
 # Local MCP server
 mcp-server/
+
+# 本机拉书 / 万相启动脚本，只留在这台电脑，不入库
+scripts/DIANZHONG_MANUAL.md
+scripts/FANQIE_AGENT_ON_TICK.md
+scripts/run_dianzhong_manual.ps1
+scripts/run_fanqie_full_slot.ps1
+scripts/run_fanqie_loop.ps1
+scripts/run_fanqie_once.ps1
+scripts/run_scheduled_pull.ps1
+scripts/start_fanqie_loop.ps1
+scripts/pull_state/
